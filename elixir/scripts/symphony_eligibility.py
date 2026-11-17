@@ -36,7 +36,7 @@ SCHEMA = 'symphony-issue-eligibility.v1'
 REVIEW_POLICY_VERSION = 'review-v1'
 TERMINAL_DEPENDENCY_STATE = 'done'
 DEFAULT_TERMINAL_STATES = {'done', 'canceled', 'cancelled', 'duplicate'}
-PHASES = ('dispatch', 'resume', 'review', 'stage')
+PHASES = ('dispatch', 'resume', 'review', 'integration_review', 'stage')
 
 
 def now():
@@ -581,6 +581,28 @@ def review_attempt_seen(issue, issue_data, state, cfg, policy_version=REVIEW_POL
     return {'identity': identity, 'record': record} if record else {'identity': identity, 'record': None}
 
 
+def integration_review_manifest(issue, cfg):
+    """Return a current pinned integration-review manifest, failing closed otherwise."""
+    from symphony_integration_review import default_review_root, load_manifest
+
+    review_root = default_review_root()
+    manifest_path = review_root / 'manifests' / f'{issue}.json'
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        fail('prepared integration-review manifest is missing or unsafe')
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        manifest_repo = Path(manifest['repo']).expanduser().resolve(strict=True)
+    except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        fail(f'prepared integration-review manifest is unreadable: {type(exc).__name__}')
+    if repo_pointer(manifest_repo) != repo_pointer(cfg['jj_repo']):
+        fail('prepared integration-review manifest points at a different JJ repository')
+    manifest = load_manifest(review_root, issue, manifest_repo)
+    if ((review_root / 'decisions' / f'{issue}.json').exists()
+            or (review_root / 'records' / f'{issue}.json').exists()):
+        fail('integration review already has a retained decision')
+    return manifest
+
+
 def check_phase(issue, phase, explicit_config=None, explicit_state_dir=None, staging_tip=None,
                 linear_data=None, policy_version=REVIEW_POLICY_VERSION):
     if phase not in PHASES:
@@ -613,6 +635,25 @@ def check_phase(issue, phase, explicit_config=None, explicit_state_dir=None, sta
     if dep_errors:
         status = 'blocked'
         reasons.extend(dep_errors)
+
+    integration_manifest = None
+    if phase == 'integration_review':
+        labels = {
+            str(node.get('name') or '').strip().lower()
+            for node in ((issue_data.get('labels') or {}).get('nodes') or [])
+            if isinstance(node, dict)
+        }
+        if normalize_state((issue_data.get('state') or {}).get('name')) != 'in review':
+            status = 'blocked'
+            reasons.append('integration_review_issue_not_in_review')
+        if not {'symphony-integration', 'symphony-integration-review'}.issubset(labels):
+            status = 'blocked'
+            reasons.append('integration_review_labels_missing')
+        try:
+            integration_manifest = integration_review_manifest(issue, cfg)
+        except Exception as exc:
+            status = 'blocked'
+            reasons.append('integration_review_manifest_invalid:' + str(exc))
 
     workspace_state = None
     workspace_tip = None
@@ -719,7 +760,7 @@ def check_phase(issue, phase, explicit_config=None, explicit_state_dir=None, sta
             'tip': workspace_tip,
             'base': state.get('staging_base'),
         },
-        'candidate': candidate,
+        'candidate': integration_manifest['source_commit'] if integration_manifest else candidate,
         'review_identity': (review_identity_data or {}).get('identity'),
         'review': review_check,
         'checked_at': now(),

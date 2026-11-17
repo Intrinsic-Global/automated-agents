@@ -32,7 +32,8 @@ and run the Elixir-based Symphony implementation, including its bounded reviewer
 retry protections. For the PRF host workflow, interactive/JJQ work and Symphony use separate staging
 refs (`agent-c-staging` and `symphony-staging`) so their writers cannot race. Reviewer-approved
 Symphony candidates receive a fast screen, then compatible candidates receive full staging
-qualification together; integration composes selected work from both streams and remains a separate gate.
+qualification together. Interactive `jjq run` uses `bb backstop:fast` for shorter feedback; integration
+still requires full validation on the exact assembled candidate before `integration` moves.
 An isolated integration-reviewer lane can review that assembled candidate and record exact-range
 evidence; `prf-dev` still performs aggregate admission and guarded integration promotion.
 You can also ask your favorite coding agent to help with the setup:

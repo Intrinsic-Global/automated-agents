@@ -155,6 +155,12 @@ Linear blockers remain strict and require the full batch's accepted staging rece
 Conflict and validation failures preserve pending records without moving staging. If receipt writing
 or a Linear update fails after staging advances, reconcile the staging result and logs before retrying.
 
+On the interactive `agent-c-staging` JJ repo, `jjq run` is configured for `bb backstop:fast` to
+keep the per-candidate feedback loop short. Set or inspect that repo-local setting with
+`jjq config check_command 'bb backstop:fast'` and `jjq config check_command`. Before advancing
+`integration`, operators still run the configured full validation against the exact assembled
+interactive + Symphony candidate and retain passing evidence as described in the runbook below.
+
 The schema supports tracker selection, workspace paths, hooks, concurrency and retry limits, Codex
 policy, logging, and optional server settings. See `../SPEC.md` and
 `lib/symphony_elixir/config/schema.ex` for the complete field definitions.

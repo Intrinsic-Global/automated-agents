@@ -78,7 +78,11 @@ jj --ignore-working-copy -R "$candidate_workspace" log --no-graph -r @ -T commit
 ```
 
 Record that exact candidate commit and resolve conflicts. Run the configured full validation against
-the assembled candidate and retain its output outside the checkout. Prepare a
+the assembled candidate and retain its output outside the checkout. This is the required full gate
+before `integration` moves, even when each interactive `jjq run` used only `bb backstop:fast` and
+staging qualification already passed. The integration reviewer requires receipts for both
+`bb validate` and `bb backstop` on this exact candidate; fast-check evidence alone cannot admit it.
+Prepare a
 `prf-dev.staging-admission.v1` aggregate record binding that candidate, current integration target,
 ordered commit range, selected Linear issues, and digest-bound passing validation receipts. The
 integration reviewer will refuse to launch without that record. Then prepare a dedicated

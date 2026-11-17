@@ -9,7 +9,7 @@ defmodule SymphonyElixir.Eligibility do
   require Logger
   alias SymphonyElixir.Tracker.Issue
 
-  @phases ["dispatch", "resume", "review", "stage"]
+  @phases ["dispatch", "resume", "review", "integration_review", "stage"]
 
   @spec check(Issue.t(), String.t()) :: {:ok, map()} | {:error, term()}
   def check(%Issue{} = issue, phase) when phase in @phases and is_binary(issue.identifier) do

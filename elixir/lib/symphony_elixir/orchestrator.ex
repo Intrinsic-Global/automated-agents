@@ -920,10 +920,14 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp eligible_for_dispatch?(%Issue{} = issue) do
     phase =
-      case normalize_issue_state(issue.state) do
-        "in progress" -> "resume"
-        "in review" -> "review"
-        _ -> "dispatch"
+      if integration_review_issue?(issue) do
+        "integration_review"
+      else
+        case normalize_issue_state(issue.state) do
+          "in progress" -> "resume"
+          "in review" -> "review"
+          _ -> "dispatch"
+        end
       end
 
     case Eligibility.check(issue, phase) do
@@ -1028,6 +1032,11 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp issue_routable?(%Issue{} = issue) do
     Issue.routable?(issue, Config.settings!().tracker.required_labels)
+  end
+
+  defp integration_review_issue?(%Issue{} = issue) do
+    labels = MapSet.new(Issue.label_names(issue), &String.downcase/1)
+    MapSet.subset?(MapSet.new(["symphony-integration", "symphony-integration-review"]), labels)
   end
 
   defp terminal_issue_state?(state_name, terminal_states) when is_binary(state_name) do

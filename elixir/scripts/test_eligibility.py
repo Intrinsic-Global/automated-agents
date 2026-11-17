@@ -256,6 +256,31 @@ class EligibilityTest(unittest.TestCase):
         self.assertEqual(result['status'], 'blocked', result)
         self.assertIn('candidate_missing', result['reasons'])
 
+    def test_integration_review_uses_pinned_manifest_instead_of_coding_candidate_state(self):
+        issue = self.issue([], 'In Review')
+        issue['labels']['nodes'] = [
+            {'name': 'symphony-integration'},
+            {'name': 'symphony-integration-review'},
+        ]
+        manifest = {'source_commit': 'a' * 40, 'target_commit': 'b' * 40}
+        with patch.object(elig, 'integration_review_manifest', return_value=manifest):
+            result = self.check('integration_review', issue)
+
+        self.assertEqual(result['status'], 'eligible', result)
+        self.assertEqual(result['candidate'], 'a' * 40)
+        self.assertNotIn('candidate_missing', result['reasons'])
+        self.assertNotIn('staging_base_missing', result['reasons'])
+
+    def test_integration_review_fails_closed_on_wrong_state_or_missing_label(self):
+        issue = self.issue([], 'Todo')
+        issue['labels']['nodes'] = [{'name': 'symphony-integration'}]
+        with patch.object(elig, 'integration_review_manifest', return_value={'source_commit': 'a' * 40}):
+            result = self.check('integration_review', issue)
+
+        self.assertEqual(result['status'], 'blocked', result)
+        self.assertIn('integration_review_issue_not_in_review', result['reasons'])
+        self.assertIn('integration_review_labels_missing', result['reasons'])
+
     def prepare_review_candidate(self, candidate=None):
         candidate = candidate or self.base
         self.record_workspace()
