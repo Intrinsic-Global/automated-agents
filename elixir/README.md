@@ -138,19 +138,17 @@ Symphony staging advances while an independent issue is still being coded, the a
 pinned base; the host does not rebase the workspace. Review and staging admission accept an older
 base only when it remains an ancestor of current staging. The host combines each reviewed candidate
 with current `symphony-staging`, rejects conflicts or diverged history, and runs bb backstop:fast before
-recording it in the pending staging queue. Pending candidates do not move symphony-staging, receive
-an accepted staging receipt, or unlock Linear dependencies. Operators batch compatible candidates
-with python3 symphony-stage-reviewed.py --qualify-pending prf <ISSUE ...>, from a shell with the
-Symphony host environment loaded (repo config, workspace root, and Linear credentials). Inspect
-the queue with --list-pending prf. Select issue IDs explicitly; the batch command does not consume
-the entire queue by default. It runs configured full validation once against the exact combined
-tree, then advances symphony-staging and records a receipt for each candidate. Candidates that touch
-the same paths must be qualified in separate batches, and operators must select candidates with
-compatible implementation scope;
-the exact-path overlap check does not detect semantic coupling across different files. A durable
-batch record is retained under staging-integrations/batch-records. Integration must explicitly
-assemble and qualify the selected interactive and Symphony staging histories; neither lane may
-advance the other's staging bookmark.
+recording it in the pending staging queue. The PRF host configuration now auto-qualifies one
+`routine-source` candidate at a time when its profile and Linear dependency receipts permit it.
+The host requires the separately configured, digest-pinned prf-dev policy, runs full validation and
+the staging audit against the exact combined tree, then advances only `symphony-staging` and records
+the profile and qualification receipt. It never batches unrelated candidates automatically, so
+cross-issue semantic compatibility is not inferred from path separation. Higher-risk profiles do
+not use this automatic route. Inspect pending candidates with `--list-pending prf`; the explicit
+`--qualify-pending prf <ISSUE ...>` path remains available for separately reviewed batch handling.
+A durable batch record is retained under staging-integrations/batch-records. Integration still
+requires review and qualification of the exact combined interactive and Symphony histories; neither
+lane may advance the other's staging bookmark.
 Linear blockers remain strict and require the full batch's accepted staging receipt.
 Conflict and validation failures preserve pending records without moving staging. If receipt writing
 or a Linear update fails after staging advances, reconcile the staging result and logs before retrying.
