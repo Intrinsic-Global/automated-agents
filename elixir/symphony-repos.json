@@ -21,7 +21,10 @@
         ]
       ],
       "candidate_validation": [
-        ["bb", "backstop:fast"]
+        [
+          "bb",
+          "backstop:fast"
+        ]
       ],
       "issues": {
         "PRO-94": [
@@ -130,7 +133,9 @@
       "format_command": [
         "bb",
         "fmt"
-      ]
+      ],
+      "qualification_policy_root": "$PRF_DEV_QUALIFICATION_POLICY_ROOT",
+      "auto_qualify_single_candidate": true
     },
     "prf-evm": {
       "remote": "https://github.com/protocol-robustness/prf-evm.git",

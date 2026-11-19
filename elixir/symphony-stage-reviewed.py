@@ -9,6 +9,7 @@ The gate never modifies GitHub main, publishes, deploys or changes authority.
 """
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -155,6 +156,27 @@ def resolve_repo(issue):
     cfg['name'] = repo_name
     cfg['scopes'] = cfg.get('issues', {})
     return cfg
+
+
+def candidate_qualification_profile(repo_cfg, changed_paths):
+    """Classify from the separately pinned prf-dev policy, never from model labels."""
+    root_value = repo_cfg.get('qualification_policy_root')
+    if not root_value:
+        raise RuntimeError('Automatic staging requires a separately configured qualification policy root')
+    root = Path(root_value).expanduser().resolve()
+    module_path = root / 'src' / 'prf_dev' / 'qualification.py'
+    policy_path = root / 'policies' / 'qualification-profiles.v1.json'
+    if not module_path.is_file() or not policy_path.is_file():
+        raise RuntimeError('Pinned qualification policy module or profile set is unavailable: ' + str(root))
+    spec = importlib.util.spec_from_file_location('symphony_pinned_qualification', module_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError('Cannot load qualification policy module from configured root')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    policy, digest = module.load_policy(policy_path)
+    profile = module.classify_paths(changed_paths, policy)
+    profile['policy_sha256'] = digest
+    return profile
 
 
 def path_allowed(path, allowed_paths):
@@ -374,12 +396,12 @@ def jj_op_id(repo):
         return None
 
 
-def stage_eligibility(issue, staging_tip):
+def stage_eligibility(issue, staging_tip, require_receipts=False):
     if eligibility is None:
         raise RuntimeError('eligibility preflight module is unavailable; refusing to stage')
     state_file = eligibility.state_path(issue)
-    enforce = os.environ.get('SYMPHONY_ELIGIBILITY_STAGE_ENFORCE', '0').lower() in ('1', 'true', 'yes')
-    allow_legacy = os.environ.get('SYMPHONY_ELIGIBILITY_LEGACY', '1').lower() not in ('0', 'false', 'off', 'no')
+    enforce = require_receipts or os.environ.get('SYMPHONY_ELIGIBILITY_STAGE_ENFORCE', '0').lower() in ('1', 'true', 'yes')
+    allow_legacy = not require_receipts and os.environ.get('SYMPHONY_ELIGIBILITY_LEGACY', '1').lower() not in ('0', 'false', 'off', 'no')
     if not state_file.is_file():
         if enforce or not allow_legacy:
             raise RuntimeError('Eligibility state is missing; refusing the legacy staging bypass')
@@ -397,8 +419,8 @@ def stage_eligibility(issue, staging_tip):
     return result
 
 
-def maybe_audit(repo, candidate, old, new, validated_tree, target, stage_log):
-    required = os.environ.get('SYMPHONY_REQUIRE_STAGING_AUDIT', '0').lower() in ('1', 'true', 'yes')
+def maybe_audit(repo, candidate, old, new, validated_tree, target, stage_log, required_override=False):
+    required = required_override or os.environ.get('SYMPHONY_REQUIRE_STAGING_AUDIT', '0').lower() in ('1', 'true', 'yes')
     if not required:
         return {'required': False, 'verdict': 'not-run', 'path': None}
     audit_script = Path(__file__).resolve().parent / 'scripts' / 'staging_audit.py'
@@ -415,7 +437,7 @@ def maybe_audit(repo, candidate, old, new, validated_tree, target, stage_log):
 
 
 def staging_receipt(repo, repo_cfg, candidate, base, stack, old, new, mode, validated_tree,
-                    stage_log, validation, reviewed_tests, audit):
+                    stage_log, validation, reviewed_tests, audit, qualification_profile=None):
     receipt = {
         'schema': 'symphony-staging-receipt.v1',
         'issue': ISSUE,
@@ -435,6 +457,7 @@ def staging_receipt(repo, repo_cfg, candidate, base, stack, old, new, mode, vali
         'validation': [' '.join(str(x) for x in c) for c in validation],
         'tests': [' '.join(str(x) for x in c) for c in validation],
         'reviewed_tests': reviewed_tests,
+        'qualification_profile': qualification_profile,
         'jj_operation_id': jj_op_id(repo),
         'audit': audit,
         'log': str(stage_log),
@@ -494,10 +517,12 @@ def list_pending(repo_name):
     print(json.dumps({'repo': repo_name, 'pending': records}, indent=2))
 
 
-def qualify_pending(repo_name, selected_issues):
+def qualify_pending(repo_name, selected_issues, automatic=False):
     """Run the full gate once on a compatible batch, then advance trusted staging."""
     if not selected_issues:
         raise RuntimeError('Select one or more explicitly compatible pending issues')
+    if automatic and len(selected_issues) != 1:
+        raise RuntimeError('Automatic staging admits one exact reviewed candidate at a time')
     document = load_repo_config()
     if not document or repo_name not in document.get('repos', {}):
         raise RuntimeError('Unknown configured repository: ' + repo_name)
@@ -556,6 +581,12 @@ def qualify_pending(repo_name, selected_issues):
                      f"{record['base_sha']}..{record['candidate_sha']}"]).splitlines()
         if files != record['changed_paths'] or not files or any(not path_allowed(path, allowed) for path in files):
             raise RuntimeError(f'{issue_id} changed paths or configured scope differ from the queued candidate')
+        if automatic:
+            profile = candidate_qualification_profile(repo_doc, files)
+            if profile != record.get('qualification_profile'):
+                raise RuntimeError(f'{issue_id} qualification profile or policy digest changed after review')
+            if not profile.get('automated_source_staging'):
+                raise RuntimeError(f'{issue_id} profile {profile.get("profile_id")} does not permit automated staging')
     path_owners = {}
     for record in pending:
         for changed_path in record['changed_paths']:
@@ -582,7 +613,11 @@ def qualify_pending(repo_name, selected_issues):
             live_issue = linear_issue_for(issue_id)
             if live_issue['state']['name'] != 'In Review':
                 raise RuntimeError(f'{issue_id} is no longer In Review')
-            stage_eligibility(issue_id, old)
+            if automatic:
+                profile = candidate_qualification_profile(repo_doc, record['changed_paths'])
+                if profile != record.get('qualification_profile') or not profile.get('automated_source_staging'):
+                    raise RuntimeError(f'{issue_id} qualification policy changed or no longer permits automatic staging')
+            stage_eligibility(issue_id, old, require_receipts=automatic)
             producer = Path(record['producer'])
             current = run(['git', '-C', str(producer), 'rev-parse', 'refs/heads/' + record['bookmark']])
             if current != record['candidate_sha']:
@@ -642,7 +677,8 @@ def qualify_pending(repo_name, selected_issues):
         if jj_commit(repo, staging) != old:
             raise RuntimeError('Concurrent stage movement detected; staging was not advanced')
         audits = [
-            maybe_audit(repo, record['candidate_sha'], old, before, validated_tree, target, log_path)
+            maybe_audit(repo, record['candidate_sha'], old, before, validated_tree, target, log_path,
+                        required_override=automatic)
             for record in pending
         ]
         jj(target, 'bookmark', 'set', '--revision', '@', staging, log=log_path)
@@ -662,7 +698,8 @@ def qualify_pending(repo_name, selected_issues):
             'jj_operation_id': jj_op_id(repo),
             'candidates': [
                 {'issue': record['issue'], 'candidate_sha': record['candidate_sha'],
-                 'base_sha': record['base_sha'], 'changed_paths': record['changed_paths']}
+                 'base_sha': record['base_sha'], 'changed_paths': record['changed_paths'],
+                 'qualification_profile': record.get('qualification_profile')}
                 for record in pending
             ],
             'qualified_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
@@ -687,6 +724,7 @@ def qualify_pending(repo_name, selected_issues):
                 repo, cfg, record['candidate_sha'], record['base_sha'], record['candidate_commits'],
                 old, new, 'batch-merge', validated_tree, log_path, validation,
                 record['reviewed_tests'], audit,
+                record.get('qualification_profile'),
             )
             if eligibility is not None:
                 eligibility.record_staging(issue_id, receipt, explicit_config=REPO_CONFIG_PATH)
@@ -769,6 +807,10 @@ def process(decision_path, dry_run=False, manual_apply=False, local=False):
     disallowed = [path for path in files if not path_allowed(path, allowed_paths)]
     if not files or disallowed:
         raise RuntimeError(f'Candidate changed outside the approved paths for {ISSUE}: '+repr(disallowed or files))
+    auto_qualify = bool(repo_cfg.get('auto_qualify_single_candidate', False))
+    qualification_profile = candidate_qualification_profile(repo_cfg, files) if auto_qualify else None
+    if auto_qualify and not qualification_profile.get('automated_source_staging'):
+        raise RuntimeError(f'Profile {qualification_profile.get("profile_id")} does not permit automated staging')
     stack = git_stack(PRODUCER, base, candidate, allowed_paths)
     if not local:
         issue = linear_issue()
@@ -795,7 +837,7 @@ def process(decision_path, dry_run=False, manual_apply=False, local=False):
                 if not claimed and manual_apply:
                     print('Explicit manual apply: proceeding with the saved approved decision')
         if not local:
-            stage_eligibility(ISSUE, jj_commit(repo, staging))
+            stage_eligibility(ISSUE, jj_commit(repo, staging), require_receipts=auto_qualify)
         old = jj_commit(repo,staging)
         # One uniquely named local remote per immutable reviewed commit. Never touch origin.
         remote = f'symphony_{ISSUE.lower().replace("-", "")}_{candidate[:12]}'
@@ -909,6 +951,7 @@ def process(decision_path, dry_run=False, manual_apply=False, local=False):
                     'bookmark': BOOKMARK,
                     'producer': str(PRODUCER),
                     'changed_paths': files,
+                    'qualification_profile': qualification_profile,
                     'candidate_commits': stack,
                     'reviewed_tests': document['reviewed_tests'],
                     'staging_tip_at_screen': old,
@@ -916,6 +959,10 @@ def process(decision_path, dry_run=False, manual_apply=False, local=False):
                     'fast_validation_log': str(stage_log),
                 }
                 pending_path = write_pending_candidate(pending_record)
+                if auto_qualify:
+                    linear_comment(issue['id'], f'Independent review and fast checks passed for {candidate}. The pinned qualification profile permits automatic staging; full validation, dependency receipts and the staging audit are now being checked. The staging bookmark has not moved yet.')
+                    qualify_pending(repo_cfg['name'], [ISSUE], automatic=True)
+                    return
                 linear_comment(issue['id'], f'Review approved and fast candidate checks passed. Candidate {candidate} is queued for batched full staging qualification. It has not advanced {staging}, has no accepted staging receipt, and does not unlock dependent issues. Pending record: {pending_path}.')
                 print(json.dumps({'status': 'pending-full-qualification', 'issue': ISSUE,
                                   'repo': repo_cfg['name'], 'candidate_sha': candidate,
