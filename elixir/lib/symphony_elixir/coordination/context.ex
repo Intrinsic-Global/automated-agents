@@ -16,28 +16,28 @@ defmodule SymphonyElixir.Coordination.Context do
   @max_roles 20
   @max_targets 50
   @max_text_bytes 16_384
-  @context_fields MapSet.new([
-                    "schema",
-                    "assignment_id",
-                    "policy_version",
-                    "allowed_actions",
-                    "allowed_roles",
-                    "allowed_targets",
-                    "allowed_scope",
-                    "linear",
-                    "execution",
-                    "evidence"
-                  ])
-  @linear_fields MapSet.new(["id", "identifier", "title", "description", "state", "labels", "blocked_by", "updated_at"])
-  @blocker_fields MapSet.new(["id", "identifier", "state"])
-  @execution_fields MapSet.new(["execution_id", "agent_role", "status", "outcome", "summary"])
-  @evidence_fields MapSet.new(["ref", "kind", "status", "summary", "digest"])
+  @context_fields [
+    "schema",
+    "assignment_id",
+    "policy_version",
+    "allowed_actions",
+    "allowed_roles",
+    "allowed_targets",
+    "allowed_scope",
+    "linear",
+    "execution",
+    "evidence"
+  ]
+  @linear_fields ["id", "identifier", "title", "description", "state", "labels", "blocked_by", "updated_at"]
+  @blocker_fields ["id", "identifier", "state"]
+  @execution_fields ["execution_id", "agent_role", "status", "outcome", "summary"]
+  @evidence_fields ["ref", "kind", "status", "summary", "digest"]
 
   @type result :: %{required(String.t()) => term()}
 
   @spec verify(map()) :: :ok | {:error, :invalid_context}
   def verify(%{"context" => context, "context_digest" => digest}) when is_map(context) do
-    with true <- MapSet.new(Map.keys(context)) == @context_fields,
+    with true <- exact_fields?(context, @context_fields),
          true <- context["schema"] == @schema,
          true <- valid_digest?(digest),
          true <- valid_context_shape?(context),
@@ -134,7 +134,6 @@ defmodule SymphonyElixir.Coordination.Context do
          "updated_at" => updated_at
        }}
     else
-      false -> {:error, :invalid_context}
       {:error, reason} -> {:error, reason}
     end
   end
@@ -323,7 +322,7 @@ defmodule SymphonyElixir.Coordination.Context do
   end
 
   defp valid_linear_shape?(linear) when is_map(linear) do
-    MapSet.new(Map.keys(linear)) == @linear_fields and valid_linear_text?(linear) and
+    exact_fields?(linear, @linear_fields) and valid_linear_text?(linear) and
       valid_unique_text_list?(linear["labels"], 100, 128) and valid_blockers?(linear["blocked_by"])
   end
 
@@ -336,7 +335,7 @@ defmodule SymphonyElixir.Coordination.Context do
   end
 
   defp valid_execution_shape?(execution) when is_map(execution) do
-    MapSet.new(Map.keys(execution)) == @execution_fields and
+    exact_fields?(execution, @execution_fields) and
       valid_text_or_nil?(execution["execution_id"], 128) and
       valid_text_or_nil?(execution["agent_role"], 128) and
       valid_text_or_nil?(execution["status"], 128) and
@@ -348,7 +347,7 @@ defmodule SymphonyElixir.Coordination.Context do
 
   defp valid_blockers?(blockers) when is_list(blockers) and length(blockers) <= 100 do
     Enum.all?(blockers, fn blocker ->
-      is_map(blocker) and MapSet.new(Map.keys(blocker)) == @blocker_fields and
+      is_map(blocker) and exact_fields?(blocker, @blocker_fields) and
         valid_text_or_nil?(blocker["id"], 256) and valid_text_or_nil?(blocker["identifier"], 128) and
         valid_text_or_nil?(blocker["state"], 128)
     end)
@@ -358,7 +357,7 @@ defmodule SymphonyElixir.Coordination.Context do
 
   defp valid_evidence?(evidence) when is_list(evidence) and length(evidence) <= @max_evidence do
     Enum.all?(evidence, fn record ->
-      is_map(record) and MapSet.new(Map.keys(record)) == @evidence_fields and
+      is_map(record) and exact_fields?(record, @evidence_fields) and
         valid_text?(record["ref"], 256) and
         record["kind"] in ["execution", "candidate", "review", "staging", "dependency"] and
         valid_text?(record["status"], 128) and valid_text?(record["summary"], 2_048) and
@@ -390,13 +389,11 @@ defmodule SymphonyElixir.Coordination.Context do
   defp digest_matches?(context, digest) do
     encoded = canonical_json(context)
     byte_size(encoded) <= @max_context_bytes and sha256(encoded) == digest
-  rescue
-    _ -> false
-  catch
-    _, _ -> false
   end
 
   defp valid_digest?(digest), do: is_binary(digest) and Regex.match?(~r/^[0-9a-f]{64}$/, digest)
+
+  defp exact_fields?(map, fields), do: map |> Map.keys() |> Enum.sort() == Enum.sort(fields)
 
   defp sha256(value), do: :crypto.hash(:sha256, value) |> Base.encode16(case: :lower)
 end

@@ -2,24 +2,24 @@ defmodule SymphonyElixir.Coordination.AgentResult do
   @moduledoc "Validates the advisory structured result returned by an existing worker."
 
   @schema "symphony.agent-result.v1"
-  @fields MapSet.new([
-            "schema",
-            "assignment_id",
-            "agent_role",
-            "outcome",
-            "summary",
-            "candidate",
-            "findings",
-            "requests",
-            "evidence_refs"
-          ])
+  @fields [
+    "schema",
+    "assignment_id",
+    "agent_role",
+    "outcome",
+    "summary",
+    "candidate",
+    "findings",
+    "requests",
+    "evidence_refs"
+  ]
   @result_outcomes ["completed", "review_requested", "candidate_ready", "blocked", "failed", "delegated"]
   @request_types ["independent_review", "specialist_investigation", "clarification", "evidence_request"]
 
   @spec validate(map(), String.t(), [String.t()]) :: {:ok, map()} | {:error, atom()}
   def validate(result, assignment_id, allowed_roles)
       when is_map(result) and is_binary(assignment_id) and is_list(allowed_roles) do
-    with true <- MapSet.new(Map.keys(result)) == @fields,
+    with true <- exact_fields?(result, @fields),
          true <- result["schema"] == @schema,
          true <- result["assignment_id"] == assignment_id,
          true <- result["agent_role"] in allowed_roles,
@@ -33,7 +33,6 @@ defmodule SymphonyElixir.Coordination.AgentResult do
     else
       false -> {:error, :invalid_agent_result}
       {:error, reason} -> {:error, reason}
-      _ -> {:error, :invalid_agent_result}
     end
   end
 
@@ -42,9 +41,9 @@ defmodule SymphonyElixir.Coordination.AgentResult do
   defp validate_candidate(nil), do: :ok
 
   defp validate_candidate(candidate) when is_map(candidate) do
-    fields = MapSet.new(["commit", "tree", "base_commit"])
+    fields = ["commit", "tree", "base_commit"]
 
-    if MapSet.new(Map.keys(candidate)) == fields and
+    if exact_fields?(candidate, fields) and
          Enum.all?(Map.values(candidate), &valid_object_id?/1) do
       :ok
     else
@@ -55,11 +54,11 @@ defmodule SymphonyElixir.Coordination.AgentResult do
   defp validate_candidate(_), do: {:error, :invalid_agent_result}
 
   defp validate_findings(findings, allowed_refs) when is_list(findings) and length(findings) <= 50 do
-    fields = MapSet.new(["id", "severity", "summary", "evidence_refs"])
+    fields = ["id", "severity", "summary", "evidence_refs"]
 
     Enum.reduce_while(findings, {:ok, []}, fn finding, {:ok, acc} ->
       with true <- is_map(finding),
-           true <- MapSet.new(Map.keys(finding)) == fields,
+           true <- exact_fields?(finding, fields),
            :ok <- validate_text(finding["id"], 128),
            true <- finding["severity"] in ["low", "medium", "high", "critical"],
            :ok <- validate_text(finding["summary"], 2_048),
@@ -79,10 +78,10 @@ defmodule SymphonyElixir.Coordination.AgentResult do
   defp validate_findings(_, _), do: {:error, :invalid_agent_result}
 
   defp validate_requests(requests) when is_list(requests) and length(requests) <= 20 do
-    fields = MapSet.new(["type", "scope"])
+    fields = ["type", "scope"]
 
     if Enum.all?(requests, fn request ->
-         is_map(request) and MapSet.new(Map.keys(request)) == fields and
+         is_map(request) and exact_fields?(request, fields) and
            request["type"] in @request_types and validate_text(request["scope"], 512) == :ok
        end) do
       {:ok, requests}
@@ -119,6 +118,8 @@ defmodule SymphonyElixir.Coordination.AgentResult do
   end
 
   defp validate_text(_, _), do: {:error, :invalid_agent_result}
+
+  defp exact_fields?(map, fields), do: map |> Map.keys() |> Enum.sort() == Enum.sort(fields)
 
   defp valid_object_id?(value), do: is_binary(value) and Regex.match?(~r/^[0-9a-f]{40}$/, value)
 end

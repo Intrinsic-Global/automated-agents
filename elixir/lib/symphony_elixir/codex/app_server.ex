@@ -11,6 +11,8 @@ defmodule SymphonyElixir.Codex.AppServer do
   @turn_start_id 3
   @port_line_bytes 1_048_576
   @max_stream_log_bytes 1_000
+  @planner_thread_sandbox "read-only"
+  @planner_turn_sandbox_policy %{"type" => "readOnly", "networkAccess" => false}
   @type session :: %{
           port: port(),
           metadata: map(),
@@ -22,6 +24,7 @@ defmodule SymphonyElixir.Codex.AppServer do
           workspace: Path.t(),
           worker_host: String.t() | nil,
           dynamic_tool_binding: map(),
+          mode: :agent | :planner,
           on_message: (map() -> term())
         }
 
@@ -39,20 +42,26 @@ defmodule SymphonyElixir.Codex.AppServer do
   @spec start_session(Path.t(), keyword()) :: {:ok, session()} | {:error, term()}
   def start_session(workspace, opts \\ []) do
     worker_host = Keyword.get(opts, :worker_host)
+    mode = Keyword.get(opts, :mode, :agent)
+    codex_home = Keyword.get(opts, :codex_home)
     on_message = Keyword.get(opts, :on_message, &default_on_message/1)
-    dynamic_tool_binding = DynamicTool.bind()
 
-    with {:ok, expanded_workspace} <- validate_workspace_cwd(workspace, worker_host),
-         {:ok, port} <- start_port(expanded_workspace, worker_host, dynamic_tool_binding) do
+    with :ok <- validate_mode(mode, worker_host),
+         {:ok, expanded_workspace} <- validate_workspace_cwd(workspace, worker_host),
+         :ok <- validate_mode_workspace(mode, expanded_workspace),
+         {:ok, canonical_codex_home} <- validate_codex_home(mode, codex_home, expanded_workspace),
+         dynamic_tool_binding = DynamicTool.bind(),
+         tool_binding = tool_binding(mode, dynamic_tool_binding),
+         {:ok, port} <- start_port(expanded_workspace, worker_host, tool_binding, mode, canonical_codex_home) do
       metadata = port_metadata(port, worker_host)
 
-      with {:ok, session_policies} <- session_policies(expanded_workspace, worker_host),
+      with {:ok, session_policies} <- session_policies(expanded_workspace, worker_host, mode),
            {:ok, thread_id} <-
              do_start_session(
                port,
                expanded_workspace,
                session_policies,
-               dynamic_tool_binding,
+               tool_binding,
                on_message,
                metadata
              ) do
@@ -67,7 +76,8 @@ defmodule SymphonyElixir.Codex.AppServer do
            thread_id: thread_id,
            workspace: expanded_workspace,
            worker_host: worker_host,
-           dynamic_tool_binding: dynamic_tool_binding,
+           dynamic_tool_binding: tool_binding,
+           mode: mode,
            on_message: on_message
          }}
       else
@@ -89,6 +99,7 @@ defmodule SymphonyElixir.Codex.AppServer do
           thread_id: thread_id,
           workspace: workspace,
           dynamic_tool_binding: dynamic_tool_binding,
+          mode: mode,
           on_message: session_on_message
         },
         prompt,
@@ -98,9 +109,11 @@ defmodule SymphonyElixir.Codex.AppServer do
     on_message = Keyword.get(opts, :on_message, session_on_message)
 
     tool_executor =
-      Keyword.get(opts, :tool_executor, fn tool, arguments ->
-        DynamicTool.execute(tool, arguments, dynamic_tool_binding, issue: issue)
-      end)
+      if mode == :planner do
+        tool_executor(:planner, dynamic_tool_binding, issue)
+      else
+        Keyword.get(opts, :tool_executor, tool_executor(:agent, dynamic_tool_binding, issue))
+      end
 
     case start_turn(
            port,
@@ -110,7 +123,8 @@ defmodule SymphonyElixir.Codex.AppServer do
              issue: issue,
              workspace: workspace,
              approval_policy: approval_policy,
-             turn_sandbox_policy: turn_sandbox_policy
+             turn_sandbox_policy: turn_sandbox_policy,
+             output_schema: Keyword.get(opts, :output_schema)
            },
            on_message,
            metadata
@@ -130,17 +144,18 @@ defmodule SymphonyElixir.Codex.AppServer do
           metadata
         )
 
-        case await_turn_completion(port, on_message, tool_executor, auto_approve_requests) do
-          {:ok, result} ->
+        case await_turn_completion(port, on_message, tool_executor, auto_approve_requests, opts) do
+          {:ok, result, token_total} ->
             Logger.info("Codex session completed for #{issue_context(issue)} session_id=#{session_id}")
 
-            {:ok,
-             %{
-               result: result,
-               session_id: session_id,
-               thread_id: thread_id,
-               turn_id: turn_id
-             }}
+            response = %{
+              result: result,
+              session_id: session_id,
+              thread_id: thread_id,
+              turn_id: turn_id
+            }
+
+            {:ok, if(is_integer(token_total), do: Map.put(response, :token_total, token_total), else: response)}
 
           {:error, reason} ->
             Logger.warning("Codex session ended with error for #{issue_context(issue)} session_id=#{session_id}: #{inspect(reason)}")
@@ -212,7 +227,7 @@ defmodule SymphonyElixir.Codex.AppServer do
     end
   end
 
-  defp start_port(workspace, nil, dynamic_tool_binding) do
+  defp start_port(workspace, nil, dynamic_tool_binding, mode, codex_home) do
     executable = System.find_executable("bash")
 
     if is_nil(executable) do
@@ -225,9 +240,9 @@ defmodule SymphonyElixir.Codex.AppServer do
             :binary,
             :exit_status,
             :stderr_to_stdout,
-            args: [~c"-lc", String.to_charlist(local_launch_command(dynamic_tool_binding))],
+            args: [~c"-lc", String.to_charlist(local_launch_command(dynamic_tool_binding, mode))],
             cd: String.to_charlist(workspace),
-            env: tracker_secret_port_env(dynamic_tool_binding),
+            env: tracker_secret_port_env(dynamic_tool_binding) ++ codex_home_port_env(codex_home),
             line: @port_line_bytes
           ]
         )
@@ -236,15 +251,25 @@ defmodule SymphonyElixir.Codex.AppServer do
     end
   end
 
-  defp start_port(workspace, worker_host, dynamic_tool_binding) when is_binary(worker_host) do
+  defp start_port(workspace, worker_host, dynamic_tool_binding, :agent, _codex_home)
+       when is_binary(worker_host) do
     remote_command = remote_launch_command(workspace, dynamic_tool_binding)
     SSH.start_port(worker_host, remote_command, line: @port_line_bytes)
   end
 
-  defp local_launch_command(dynamic_tool_binding) do
+  defp local_launch_command(dynamic_tool_binding, :agent) do
     [
       tracker_secret_unset_command(dynamic_tool_binding),
       "exec #{Config.settings!().codex.command}"
+    ]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join(" && ")
+  end
+
+  defp local_launch_command(dynamic_tool_binding, :planner) do
+    [
+      tracker_secret_unset_command(dynamic_tool_binding),
+      "exec #{Config.settings!().codex.command} --disable shell_tool --disable unified_exec --disable apps --disable browser_use --config 'mcp_servers={}'"
     ]
     |> Enum.reject(&is_nil/1)
     |> Enum.join(" && ")
@@ -319,12 +344,95 @@ defmodule SymphonyElixir.Codex.AppServer do
     end
   end
 
-  defp session_policies(workspace, nil) do
-    Config.codex_runtime_settings(workspace)
+  defp session_policies(workspace, worker_host, :agent) when is_binary(worker_host) do
+    Config.codex_runtime_settings(workspace, remote: true)
   end
 
-  defp session_policies(workspace, worker_host) when is_binary(worker_host) do
-    Config.codex_runtime_settings(workspace, remote: true)
+  defp session_policies(workspace, nil, :agent), do: Config.codex_runtime_settings(workspace)
+
+  defp session_policies(_workspace, nil, :planner) do
+    {:ok,
+     %{
+       approval_policy: "on-request",
+       thread_sandbox: @planner_thread_sandbox,
+       turn_sandbox_policy: @planner_turn_sandbox_policy,
+       ephemeral: true
+     }}
+  end
+
+  defp validate_mode(:agent, _worker_host), do: :ok
+  defp validate_mode(:planner, nil), do: :ok
+  defp validate_mode(:planner, _worker_host), do: {:error, :planner_local_only}
+  defp validate_mode(_mode, _worker_host), do: {:error, :invalid_session_mode}
+
+  defp validate_mode_workspace(:agent, _workspace), do: :ok
+
+  defp validate_mode_workspace(:planner, workspace) do
+    case File.ls(workspace) do
+      {:ok, []} -> :ok
+      {:ok, _entries} -> {:error, :planner_workspace_not_empty}
+      {:error, reason} -> {:error, {:planner_workspace_unreadable, reason}}
+    end
+  end
+
+  defp validate_codex_home(:agent, _codex_home, _workspace), do: {:ok, nil}
+
+  defp validate_codex_home(:planner, codex_home, workspace) when is_binary(codex_home) do
+    expanded = Path.expand(codex_home)
+
+    with {:ok, canonical} <- PathSafety.canonicalize(expanded),
+         true <- canonical == expanded,
+         true <- not path_within?(canonical, workspace),
+         {:ok, %File.Stat{type: :directory, mode: mode}} <- File.lstat(canonical),
+         true <- Bitwise.band(mode, 0o077) == 0,
+         {:ok, %File.Stat{type: :regular, mode: auth_mode}} <- File.lstat(Path.join(canonical, "auth.json")),
+         true <- Bitwise.band(auth_mode, 0o077) == 0,
+         :ok <- reject_codex_home_extension(canonical, "config.toml"),
+         :ok <- reject_codex_home_extension(canonical, "plugins"),
+         :ok <- reject_codex_home_extension(canonical, "skills"),
+         :ok <- reject_codex_home_extension(canonical, "mcp") do
+      {:ok, canonical}
+    else
+      false -> {:error, :unsafe_planner_codex_home}
+      {:error, :enoent} -> {:error, :planner_codex_auth_missing}
+      {:error, :unsafe_planner_codex_home} -> {:error, :unsafe_planner_codex_home}
+      {:error, reason} -> {:error, {:unsafe_planner_codex_home, reason}}
+      _ -> {:error, :unsafe_planner_codex_home}
+    end
+  end
+
+  defp validate_codex_home(:planner, _codex_home, _workspace),
+    do: {:error, :planner_codex_home_required}
+
+  defp reject_codex_home_extension(codex_home, name) do
+    case File.lstat(Path.join(codex_home, name)) do
+      {:error, :enoent} -> :ok
+      _ -> {:error, :unsafe_planner_codex_home}
+    end
+  end
+
+  defp path_within?(path, parent) do
+    path == parent or String.starts_with?(path, Path.expand(parent) <> "/")
+  end
+
+  defp tool_binding(:agent, binding), do: binding
+  defp tool_binding(:planner, binding), do: Map.put(binding, :tool_specs, [])
+
+  defp tool_executor(:agent, binding, issue) do
+    fn tool, arguments -> DynamicTool.execute(tool, arguments, binding, issue: issue) end
+  end
+
+  defp tool_executor(:planner, _binding, _issue) do
+    fn _tool, _arguments -> %{"success" => false, "output" => "Planner tools are disabled."} end
+  end
+
+  defp codex_home_port_env(nil), do: []
+  defp codex_home_port_env(path), do: [{~c"CODEX_HOME", String.to_charlist(path)}]
+
+  defp maybe_put_output_schema(params, nil), do: params
+
+  defp maybe_put_output_schema(request, schema) when is_map(schema) do
+    Map.update!(request, "params", &Map.put(&1, "outputSchema", schema))
   end
 
   defp do_start_session(port, workspace, session_policies, dynamic_tool_binding, on_message, metadata) do
@@ -337,7 +445,7 @@ defmodule SymphonyElixir.Codex.AppServer do
   defp start_thread(
          port,
          workspace,
-         %{approval_policy: approval_policy, thread_sandbox: thread_sandbox},
+         %{approval_policy: approval_policy, thread_sandbox: thread_sandbox} = policies,
          dynamic_tool_binding,
          on_message,
          metadata
@@ -349,7 +457,9 @@ defmodule SymphonyElixir.Codex.AppServer do
         "approvalPolicy" => approval_policy,
         "sandbox" => thread_sandbox,
         "cwd" => workspace,
-        "dynamicTools" => dynamic_tool_binding.tool_specs
+        "dynamicTools" => dynamic_tool_binding.tool_specs,
+        "config" => %{"mcp_servers" => %{}},
+        "ephemeral" => Map.get(policies, :ephemeral, false)
       }
     })
 
@@ -373,28 +483,33 @@ defmodule SymphonyElixir.Codex.AppServer do
            issue: issue,
            workspace: workspace,
            approval_policy: approval_policy,
-           turn_sandbox_policy: turn_sandbox_policy
+           turn_sandbox_policy: turn_sandbox_policy,
+           output_schema: output_schema
          },
          on_message,
          metadata
        ) do
-    send_message(port, %{
-      "method" => "turn/start",
-      "id" => @turn_start_id,
-      "params" => %{
-        "threadId" => thread_id,
-        "input" => [
-          %{
-            "type" => "text",
-            "text" => prompt
-          }
-        ],
-        "cwd" => workspace,
-        "title" => "#{issue.identifier}: #{issue.title}",
-        "approvalPolicy" => approval_policy,
-        "sandboxPolicy" => turn_sandbox_policy
+    send_message(
+      port,
+      %{
+        "method" => "turn/start",
+        "id" => @turn_start_id,
+        "params" => %{
+          "threadId" => thread_id,
+          "input" => [
+            %{
+              "type" => "text",
+              "text" => prompt
+            }
+          ],
+          "cwd" => workspace,
+          "title" => "#{issue.identifier}: #{issue.title}",
+          "approvalPolicy" => approval_policy,
+          "sandboxPolicy" => turn_sandbox_policy
+        }
       }
-    })
+      |> maybe_put_output_schema(output_schema)
+    )
 
     case await_response(port, @turn_start_id, on_message, metadata) do
       {:ok, %{"turn" => %{"id" => turn_id}}} -> {:ok, turn_id}
@@ -402,17 +517,29 @@ defmodule SymphonyElixir.Codex.AppServer do
     end
   end
 
-  defp await_turn_completion(port, on_message, tool_executor, auto_approve_requests) do
-    deadline = System.monotonic_time(:millisecond) + Config.settings!().codex.turn_timeout_ms
+  defp await_turn_completion(port, on_message, tool_executor, auto_approve_requests, opts) do
+    deadline =
+      System.monotonic_time(:millisecond) +
+        Keyword.get(opts, :turn_timeout_ms, Config.settings!().codex.turn_timeout_ms)
+
     Process.put({__MODULE__, :turn_tool_calls}, 0)
     Process.put({__MODULE__, :repeated_tool_results}, %{})
 
+    Process.put(
+      {__MODULE__, :turn_token_limit},
+      Keyword.get(opts, :max_tokens_per_turn, Config.settings!().codex.max_tokens_per_turn)
+    )
+
     try do
-      receive_loop(port, on_message, deadline, "", tool_executor, auto_approve_requests)
+      case receive_loop(port, on_message, deadline, "", tool_executor, auto_approve_requests) do
+        {:ok, result} -> {:ok, result, Process.get({__MODULE__, :turn_reported_tokens})}
+        error -> error
+      end
     after
       Process.delete({__MODULE__, :turn_tool_calls})
       Process.delete({__MODULE__, :repeated_tool_results})
       Process.delete({__MODULE__, :turn_reported_tokens})
+      Process.delete({__MODULE__, :turn_token_limit})
     end
   end
 
@@ -846,7 +973,7 @@ defmodule SymphonyElixir.Codex.AppServer do
   end
 
   defp account_token_usage(payload) do
-    limit = Config.settings!().codex.max_tokens_per_turn
+    limit = Process.get({__MODULE__, :turn_token_limit}, Config.settings!().codex.max_tokens_per_turn)
     reported = reported_total_tokens(payload)
     previous = Process.get({__MODULE__, :turn_reported_tokens}, 0)
     total = max(previous, reported || 0)

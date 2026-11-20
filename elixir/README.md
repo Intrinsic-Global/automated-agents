@@ -11,6 +11,12 @@ Symphony polls a configured issue tracker, creates an isolated workspace for eac
 Codex in app-server mode with a project workflow prompt. It can expose a Phoenix dashboard and JSON
 API when enabled in configuration.
 
+The coordination foundation includes bounded context and result contracts, a tool-restricted Codex
+planner, a coordinator pipeline that refreshes Linear before authorization, host-side
+issue/role/action revalidation, and durable idempotent action intents. This pipeline is not yet
+connected to the orchestrator's autonomous continuation loop; stored intents do not launch workers
+or change issue, review, staging, integration, or publication state.
+
 ## Prerequisites
 
 - Elixir 1.19.5 and Erlang/OTP 28 (versions are pinned in `mise.toml`).

@@ -4,20 +4,20 @@ defmodule SymphonyElixir.Coordination.Decision do
   alias SymphonyElixir.Coordination.Context
 
   @schema "symphony.coordinator-decision.v1"
-  @fields MapSet.new([
-            "schema",
-            "assignment_id",
-            "context_digest",
-            "action",
-            "agent_role",
-            "target_agent",
-            "prompt",
-            "reason",
-            "expected_result",
-            "evidence_refs",
-            "proposed_scope",
-            "confidence"
-          ])
+  @fields [
+    "schema",
+    "assignment_id",
+    "context_digest",
+    "action",
+    "agent_role",
+    "target_agent",
+    "prompt",
+    "reason",
+    "expected_result",
+    "evidence_refs",
+    "proposed_scope",
+    "confidence"
+  ]
 
   @spec validate(map(), map()) :: {:ok, map()} | {:error, atom()}
   def validate(decision, context_result), do: validate(decision, context_result, [])
@@ -31,7 +31,7 @@ defmodule SymphonyElixir.Coordination.Decision do
     with true <- is_map(context),
          :ok <- Context.verify(context_result),
          true <- is_integer(max_prompt_bytes) and max_prompt_bytes > 0,
-         true <- MapSet.new(Map.keys(decision)) == @fields,
+         true <- exact_fields?(decision, @fields),
          true <- decision["schema"] == @schema,
          true <- decision["assignment_id"] == context["assignment_id"],
          true <- decision["context_digest"] == expected_digest and valid_digest?(expected_digest),
@@ -50,7 +50,6 @@ defmodule SymphonyElixir.Coordination.Decision do
     else
       false -> {:error, :invalid_decision}
       {:error, reason} -> {:error, reason}
-      _ -> {:error, :invalid_decision}
     end
   end
 
@@ -94,7 +93,7 @@ defmodule SymphonyElixir.Coordination.Decision do
   defp evidence_refs(%{"evidence" => evidence}) when is_list(evidence),
     do: Enum.map(evidence, & &1["ref"])
 
-  defp evidence_refs(_), do: []
-
   defp valid_digest?(digest), do: is_binary(digest) and Regex.match?(~r/^[0-9a-f]{64}$/, digest)
+
+  defp exact_fields?(map, fields), do: map |> Map.keys() |> Enum.sort() == Enum.sort(fields)
 end

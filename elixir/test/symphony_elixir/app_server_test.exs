@@ -1,6 +1,98 @@
 defmodule SymphonyElixir.AppServerTest do
   use SymphonyElixir.TestSupport
 
+  test "planner session starts with isolated home, no dynamic tools, and read-only policy" do
+    test_root = Path.join(System.tmp_dir!(), "symphony-planner-session-#{System.unique_integer([:positive])}")
+    workspace_root = Path.join(test_root, "workspaces")
+    workspace = Path.join(workspace_root, "planner")
+    codex_home = Path.join(test_root, "codex-home")
+    codex_binary = Path.join(test_root, "fake-codex")
+
+    try do
+      File.mkdir_p!(workspace)
+      File.mkdir_p!(codex_home)
+      File.write!(Path.join(codex_home, "auth.json"), "{}")
+      File.chmod!(codex_home, 0o700)
+      File.chmod!(Path.join(codex_home, "auth.json"), 0o600)
+
+      File.write!(codex_binary, """
+      #!/bin/sh
+      case " $* " in
+        *" --disable shell_tool --disable unified_exec --disable apps --disable browser_use --config mcp_servers={} "*) ;;
+        *) exit 31 ;;
+      esac
+      test "$CODEX_HOME" = "#{codex_home}" || exit 32
+      printf '%s\\n' "$*" > "$CODEX_HOME/launch-options"
+      while IFS= read -r line; do
+        case "$line" in
+          *'"method":"initialize"'*) printf '%s\\n' '{"id":1,"result":{}}' ;;
+          *'"method":"thread/start"'*)
+            printf '%s\\n' "$line" > "$CODEX_HOME/thread-start-request"
+            printf '%s\\n' '{"id":2,"result":{"thread":{"id":"planner-thread"}}}'
+            ;;
+        esac
+      done
+      """)
+
+      File.chmod!(codex_binary, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: workspace_root,
+        codex_command: "#{codex_binary} app-server"
+      )
+
+      assert {:ok, session} = AppServer.start_session(workspace, mode: :planner, codex_home: codex_home)
+      assert session.mode == :planner
+      assert session.approval_policy == "on-request"
+      assert session.auto_approve_requests == false
+      assert session.thread_sandbox == "read-only"
+      assert session.turn_sandbox_policy == %{"type" => "readOnly", "networkAccess" => false}
+      assert session.dynamic_tool_binding.tool_specs == []
+      assert :ok = AppServer.stop_session(session)
+
+      launch_options = File.read!(Path.join(codex_home, "launch-options"))
+      assert launch_options =~ "--disable shell_tool --disable unified_exec"
+      assert launch_options =~ "--config mcp_servers={}"
+
+      thread_start = codex_home |> Path.join("thread-start-request") |> File.read!() |> Jason.decode!()
+      assert thread_start["params"]["approvalPolicy"] == "on-request"
+      assert thread_start["params"]["sandbox"] == "read-only"
+      assert thread_start["params"]["ephemeral"]
+      assert thread_start["params"]["dynamicTools"] == []
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "planner session rejects a workspace with project files and a home with user config" do
+    test_root = Path.join(System.tmp_dir!(), "symphony-planner-guard-#{System.unique_integer([:positive])}")
+    workspace_root = Path.join(test_root, "workspaces")
+    workspace = Path.join(workspace_root, "planner")
+    codex_home = Path.join(test_root, "codex-home")
+
+    try do
+      File.mkdir_p!(workspace)
+      File.mkdir_p!(codex_home)
+      File.write!(Path.join(codex_home, "auth.json"), "{}")
+      File.write!(Path.join(codex_home, "config.toml"), "[mcp_servers]\n")
+      File.write!(Path.join(workspace, "task.txt"), "No project files are allowed.")
+      File.chmod!(codex_home, 0o700)
+      File.chmod!(Path.join(codex_home, "auth.json"), 0o600)
+
+      write_workflow_file!(Workflow.workflow_file_path(), workspace_root: workspace_root)
+
+      assert {:error, :planner_workspace_not_empty} =
+               AppServer.start_session(workspace, mode: :planner, codex_home: codex_home)
+
+      File.rm!(Path.join(workspace, "task.txt"))
+
+      assert {:error, :unsafe_planner_codex_home} =
+               AppServer.start_session(workspace, mode: :planner, codex_home: codex_home)
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
   test "app server rejects the workspace root and paths outside workspace root" do
     test_root =
       Path.join(
