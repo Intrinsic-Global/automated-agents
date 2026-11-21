@@ -19,6 +19,19 @@ intended OS boundary. In this environment `CODEX_BIN` is unset in the shell, `.e
 to `$HOME/.local/bin/codex`, and `~/sandbox/codex` cannot be runtime-checked because its referenced
 `blwrap-args.sh` helper is absent. Do not use this snapshot as pilot-host qualification evidence.
 
+The local `codex sandbox -- sh -c 'printf sandbox-smoke-ok'` check failed with
+`app-server socket directory must be a user-owned directory with mode 0700`. Inspection showed
+`/tmp/codex-daemon-1000` is a read-only tmpfs mount with mode `000` in this execution environment.
+This matches the nested-sandbox failure documented in
+[openai/codex issue 53799](https://github.com/openai/codex/issues/53799). The reproduction there
+explains that an enclosing Codex sandbox masks this shared daemon directory and an inner Codex
+sandbox then rejects its mode. The local result therefore does not establish that the deployment
+host's launcher or permissions are broken; Codex 0.171.0 and the target launcher have not been
+tested outside this enclosing sandbox. Do not chmod or unmask the socket directory. Re-run the
+smoke check from the actual pilot host's ordinary operator shell, outside a Codex-managed sandbox,
+and record that host's mount and permission evidence. If the same error occurs there, treat it as a
+host compatibility blocker and leave coordination disabled.
+
 ## Pilot boundary
 
 - Use one fresh, non-critical Linear issue that is already eligible for the coding lane. Do not use
