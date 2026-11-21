@@ -8,6 +8,7 @@ defmodule SymphonyElixir.Orchestrator do
   import Bitwise, only: [<<<: 2]
 
   alias SymphonyElixir.{AgentRunner, Config, Eligibility, StatusDashboard, Tracker, Workspace}
+  alias SymphonyElixir.Coordination.{AgentResult, Budget, Candidate, Coordinator, Policy, Store}
   alias SymphonyElixir.Linear.Client, as: LinearClient
   alias SymphonyElixir.Tracker.Issue
 
@@ -43,6 +44,7 @@ defmodule SymphonyElixir.Orchestrator do
       blocked: %{},
       retry_attempts: %{},
       continuation_attempts: %{},
+      coordination_pending: %{},
       codex_totals: nil,
       codex_rate_limits: nil
     ]
@@ -141,14 +143,44 @@ defmodule SymphonyElixir.Orchestrator do
 
       issue_id ->
         {running_entry, state} = pop_running_entry(state, issue_id)
-        state = record_session_completion_totals(state, running_entry)
-        session_id = running_entry_session_id(running_entry)
+        {:noreply, handle_worker_down(state, issue_id, running_entry, reason)}
+    end
+  end
 
-        state = handle_agent_down(reason, state, issue_id, running_entry, session_id)
+  def handle_info({:coordination_finished, issue_id, execution_id, result}, state) do
+    case Map.get(state.coordination_pending, issue_id) do
+      %{execution_id: ^execution_id, entry: entry, worker_reason: worker_reason, timer_ref: timer_ref} ->
+        Process.cancel_timer(timer_ref)
+        state = %{state | coordination_pending: Map.delete(state.coordination_pending, issue_id)}
+        state = release_specialist_hold(state, issue_id, entry)
+        state = apply_coordination_result(state, issue_id, execution_id, entry, worker_reason, result)
+        notify_dashboard()
+        {:noreply, state}
 
-        Logger.info("Agent task finished for issue_id=#{issue_id} session_id=#{session_id} reason=#{inspect(reason)}")
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:coordination_timeout, issue_id, execution_id}, state) do
+    case Map.get(state.coordination_pending, issue_id) do
+      %{execution_id: ^execution_id, entry: entry, worker_reason: worker_reason} ->
+        state = %{state | coordination_pending: Map.delete(state.coordination_pending, issue_id)}
+
+        state =
+          apply_coordination_result(
+            state,
+            issue_id,
+            execution_id,
+            entry,
+            worker_reason,
+            {:error, :planner_timeout}
+          )
 
         notify_dashboard()
+        {:noreply, state}
+
+      _ ->
         {:noreply, state}
     end
   end
@@ -212,47 +244,760 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp handle_agent_down(:normal, state, issue_id, running_entry, session_id) do
+    handle_normal_agent_down(state, issue_id, running_entry, session_id)
+  end
+
+  defp handle_normal_agent_down(state, issue_id, running_entry, session_id) do
     if input_required_blocker?(running_entry) do
       block_input_required_agent_down(state, issue_id, running_entry, session_id, :normal)
     else
-      prior_attempt = Map.get(state.continuation_attempts, issue_id, 0)
-
-      case Workspace.record_continuation_attempt(running_entry.issue, prior_attempt) do
-        {:ok, attempt} ->
-          _ = Workspace.clear_failure_attempts(running_entry.issue)
-          max_attempts = Config.settings!().agent.max_continuation_retries
-
-          Logger.info("Agent task completed for issue_id=#{issue_id} session_id=#{session_id}; scheduling active-state continuation check attempt=#{attempt} limit=#{max_attempts}")
-
-          state
-          |> put_continuation_attempt(issue_id, attempt)
-          |> complete_issue(issue_id)
-          |> schedule_issue_retry(issue_id, 1, %{
-            identifier: running_entry.identifier,
-            issue_url: running_entry.issue.url,
-            session_id: session_id,
-            delay_type: :continuation,
-            worker_host: Map.get(running_entry, :worker_host),
-            workspace_path: Map.get(running_entry, :workspace_path)
-          })
-
-        {:error, reason} ->
-          block_issue_from_entry(
-            state,
-            issue_id,
-            running_entry,
-            "unable to persist continuation budget: #{inspect(reason)}"
-          )
-      end
+      schedule_normal_continuation(state, issue_id, running_entry, session_id)
     end
   end
 
-  defp handle_agent_down({:workspace_hook_skipped, reason}, state, issue_id, running_entry, session_id) do
+  defp maybe_start_coordination(state, reason, issue_id, running_entry, session_id) do
+    settings = Config.settings!().coordination
+
+    cond do
+      not settings.enabled ->
+        :continue
+
+      match?({:workspace_hook_skipped, _}, reason) ->
+        :continue
+
+      input_required_blocker?(running_entry) ->
+        :continue
+
+      true ->
+        start_coordination_evaluation(state, issue_id, running_entry, session_id, reason)
+    end
+  end
+
+  defp handle_worker_down(state, issue_id, running_entry, reason) do
+    state = record_session_completion_totals(state, running_entry)
+    session_id = running_entry_session_id(running_entry)
+
+    state =
+      case persist_worker_agent_result(running_entry, reason) do
+        {:error, error} ->
+          block_issue_from_entry(state, issue_id, running_entry, error)
+
+        :ok ->
+          apply_worker_down_coordination(state, issue_id, running_entry, reason, session_id)
+      end
+
+    Logger.info("Agent task finished for issue_id=#{issue_id} session_id=#{session_id} reason=#{inspect(reason)}")
+    notify_dashboard()
+    state
+  end
+
+  defp apply_worker_down_coordination(
+         state,
+         issue_id,
+         %{coordination_incoming_delegation: true} = entry,
+         :normal,
+         _session_id
+       ) do
+    hold_completed_delegation(state, issue_id, entry)
+  end
+
+  defp apply_worker_down_coordination(
+         state,
+         issue_id,
+         %{coordination_incoming_delegation: true} = entry,
+         reason,
+         _session_id
+       ) do
+    block_issue_from_entry(state, issue_id, entry, "delegated task failed: #{inspect(reason)}")
+  end
+
+  defp apply_worker_down_coordination(state, issue_id, running_entry, reason, session_id) do
+    apply_worker_down_coordination_normal(state, issue_id, running_entry, reason, session_id)
+  end
+
+  defp apply_worker_down_coordination_normal(state, issue_id, running_entry, reason, session_id) do
+    case maybe_start_coordination(state, reason, issue_id, running_entry, session_id) do
+      {:started, updated_state} ->
+        updated_state
+
+      :continue when reason == :normal ->
+        handle_agent_down(reason, state, issue_id, running_entry, session_id)
+
+      :continue ->
+        handle_abnormal_agent_down(reason, state, issue_id, running_entry, session_id)
+
+      {:error, error} ->
+        block_issue_from_entry(state, issue_id, running_entry, error)
+    end
+  end
+
+  defp start_coordination_evaluation(state, issue_id, entry, session_id, worker_reason) do
+    settings = Config.settings!().coordination
+
+    with true <- map_size(state.coordination_pending) < settings.max_concurrent_decisions,
+         {:ok, actions} <- Store.list_actions(settings.state_root, issue_id),
+         {:ok, results} <- Store.list_agent_results(settings.state_root, issue_id),
+         true <- length(actions) < settings.max_decisions_per_assignment,
+         {:ok, allowed_actions} <-
+           Budget.allowed_actions(results, actions, %{
+             enabled_actions: coordination_enabled_actions(settings),
+             max_agent_executions: settings.max_agent_executions,
+             max_delegation_depth: settings.max_delegation_depth,
+             max_total_tokens_per_assignment: settings.max_total_tokens_per_assignment,
+             max_consecutive_no_progress: settings.max_consecutive_no_progress,
+             max_review_cycles: settings.max_review_cycles,
+             max_active_age_ms: settings.max_active_age_ms
+           }),
+         allowed_actions = Policy.restrict_completion_action(allowed_actions, entry.issue, []),
+         true <- allowed_actions != [],
+         {:ok, execution, candidate_evidence} <- coordination_execution(entry, worker_reason),
+         allowed_actions =
+           restrict_failed_execution_actions(allowed_actions, candidate_evidence, worker_reason, entry),
+         true <- allowed_actions != [] do
+      execution_id = entry.execution_id
+      parent = self()
+      assignment = coordination_assignment(entry.issue, allowed_actions, settings)
+      evidence = candidate_evidence_record(candidate_evidence) ++ prior_execution_evidence(results, execution_id)
+
+      opts = [
+        request_id: execution_id,
+        enabled_actions: allowed_actions,
+        enabled_roles: ["coding", "reviewer"],
+        active_states: Config.settings!().tracker.active_states,
+        required_labels: Config.settings!().tracker.required_labels,
+        review_states: settings.review_states,
+        review_required_labels: Enum.uniq(Config.settings!().tracker.required_labels ++ settings.review_required_labels),
+        issue_fetcher: coordination_issue_fetcher(state)
+      ]
+
+      opts = maybe_add_coordination_planner(opts, state)
+
+      identity = %{parent: parent, issue_id: issue_id, execution_id: execution_id}
+      evaluation = {assignment, entry.issue, execution, evidence, opts}
+
+      case start_coordination_task(state.task_supervisor, identity, evaluation) do
+        {:ok, _pid} ->
+          timeout = settings_timeout()
+          timer_ref = Process.send_after(self(), {:coordination_timeout, issue_id, execution_id}, timeout)
+
+          pending =
+            Map.put(state.coordination_pending, issue_id, %{
+              execution_id: execution_id,
+              entry: entry,
+              worker_reason: worker_reason,
+              timer_ref: timer_ref
+            })
+
+          Logger.info("Started coordination evaluation issue_id=#{issue_id} execution_id=#{execution_id} session_id=#{session_id}")
+          {:started, %{state | coordination_pending: pending}}
+
+        {:error, reason} ->
+          {:error, "unable to start coordination planner: #{inspect(reason)}"}
+      end
+    else
+      false -> {:error, "coordination decision, concurrency, or action budget exhausted"}
+      {:error, :no_progress_budget_exhausted} -> {:error, "coordination no-progress budget exhausted"}
+      {:error, :active_age_budget_exhausted} -> {:error, "coordination active-age budget exhausted"}
+      {:error, reason} -> {:error, "coordination preflight failed: #{inspect(reason)}"}
+    end
+  end
+
+  defp coordination_enabled_actions(settings) do
+    actions = ["continue", "request_review", "block", "complete"]
+
+    if settings.allow_coding_delegation or settings.delegation_targets != [],
+      do: ["delegate", "reconcile" | actions],
+      else: actions
+  end
+
+  defp coordination_execution(entry, :normal) do
+    if is_binary(Map.get(entry, :coordination_message_id)) do
+      case Map.get(entry, :agent_result) do
+        %{"status" => "valid", "result" => %{"candidate" => nil} = result} ->
+          {:ok, completed_execution(entry, result), nil}
+
+        _ ->
+          {:error, :specialist_result_missing_or_invalid}
+      end
+    else
+      coordination_candidate_execution(entry)
+    end
+  end
+
+  defp coordination_execution(entry, _worker_reason) do
+    case Map.get(entry, :agent_result) do
+      %{"status" => "valid", "result" => %{"candidate" => %{} = candidate} = result} ->
+        case Candidate.verify(candidate, Map.get(entry, :workspace_path) || "") do
+          {:ok, evidence} -> {:ok, completed_execution(entry, result), evidence}
+          {:error, _reason} -> {:ok, failed_execution(entry), nil}
+        end
+
+      _ ->
+        {:ok, failed_execution(entry), nil}
+    end
+  end
+
+  defp coordination_candidate_execution(entry) do
+    with %{"status" => "valid", "result" => %{"candidate" => %{} = candidate} = result} <-
+           Map.get(entry, :agent_result),
+         {:ok, evidence} <- Candidate.verify(candidate, Map.get(entry, :workspace_path) || "") do
+      {:ok, completed_execution(entry, result), evidence}
+    else
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, :candidate_missing_or_invalid}
+    end
+  end
+
+  defp completed_execution(entry, result) do
+    %{
+      "execution_id" => entry.execution_id,
+      "agent_role" => result["agent_role"],
+      "status" => "completed",
+      "outcome" => result["outcome"],
+      "summary" => result["summary"],
+      "findings" => result["findings"],
+      "requests" => result["requests"]
+    }
+  end
+
+  defp failed_execution(entry) do
+    %{
+      "execution_id" => entry.execution_id,
+      "agent_role" => Config.settings!().coordination.role,
+      "status" => "failed",
+      "outcome" => "worker_failed",
+      "summary" => "Worker exited abnormally. Inspect the local run logs for details."
+    }
+  end
+
+  defp candidate_evidence_record(nil), do: []
+
+  defp candidate_evidence_record(candidate_evidence) do
+    [
+      %{
+        "ref" => "candidate:" <> candidate_evidence["commit"],
+        "kind" => "candidate",
+        "status" => "independently_reproduced",
+        "summary" => "Host verified clean workspace commit, tree, and base ancestry.",
+        "digest" => :crypto.hash(:sha256, candidate_evidence["tree"]) |> Base.encode16(case: :lower)
+      }
+    ]
+  end
+
+  defp restrict_failed_execution_actions(actions, nil, :normal, %{coordination_message_id: message_id})
+       when is_binary(message_id),
+       do: Enum.filter(actions, &(&1 in ["continue", "delegate", "block"]))
+
+  defp restrict_failed_execution_actions(actions, nil, :normal, _entry), do: actions
+
+  defp restrict_failed_execution_actions(actions, nil, _worker_reason, _entry),
+    do: Enum.filter(actions, &(&1 in ["continue", "block"]))
+
+  defp restrict_failed_execution_actions(actions, _candidate_evidence, _worker_reason, _entry), do: actions
+
+  defp start_coordination_task(supervisor, identity, evaluation) do
+    Task.Supervisor.start_child(supervisor, fn ->
+      result = safely_evaluate_coordination(evaluation)
+      send(identity.parent, {:coordination_finished, identity.issue_id, identity.execution_id, result})
+    end)
+  end
+
+  defp safely_evaluate_coordination({assignment, issue, execution, evidence, opts}) do
+    Coordinator.evaluate(assignment, issue, execution, evidence, opts)
+  rescue
+    error -> {:error, {:coordinator_failure, error.__struct__}}
+  catch
+    kind, reason -> {:error, {:coordinator_failure, kind, reason}}
+  end
+
+  defp settings_timeout do
+    settings = Config.settings!()
+    min(settings.coordination.max_active_age_ms, settings.codex.turn_timeout_ms + 5_000)
+  end
+
+  defp coordination_assignment(%Issue{} = issue, allowed_actions, settings) do
+    targets =
+      cond do
+        settings.delegation_targets != [] -> settings.delegation_targets
+        settings.allow_coding_delegation -> [settings.role]
+        true -> []
+      end
+
+    %{
+      "assignment_id" => issue.id,
+      "policy_version" => "coordination-policy-v1",
+      "allowed_actions" => allowed_actions,
+      "allowed_roles" => ["coding", "reviewer"],
+      "allowed_targets" => targets,
+      "allowed_scope" => [issue.identifier]
+    }
+  end
+
+  defp fetch_coordination_issue(issue_id) do
+    case Tracker.fetch_issues_by_ids([issue_id]) do
+      {:ok, issues} ->
+        case find_issue_by_id(issues, issue_id) do
+          %Issue{} = issue -> {:ok, issue}
+          nil -> {:error, :issue_missing}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp prior_execution_evidence(results, current_execution_id) do
+    results
+    |> Enum.reject(&(&1["execution_id"] == current_execution_id))
+    |> Enum.take(5)
+    |> Enum.flat_map(fn result_record ->
+      execution_id = result_record["execution_id"]
+      digest = result_record["payload_digest"]
+      result = result_record["result"]
+
+      if valid_prior_execution_evidence?(execution_id, digest, result) do
+        outcome = get_in(result, ["result", "outcome"]) || "unknown"
+        role = get_in(result, ["result", "agent_role"])
+        candidate_tree = prior_candidate_tree(result, role)
+
+        report = prior_agent_findings(result, role)
+
+        [
+          %{
+            "ref" => "execution:" <> execution_id,
+            "kind" => "execution",
+            "status" => result["status"],
+            "summary" => "Prior run outcome=#{outcome}; candidate tree=#{candidate_tree}. #{report}",
+            "digest" => digest
+          }
+        ]
+      else
+        []
+      end
+    end)
+  end
+
+  defp prior_candidate_tree(result, role) when role in ["coding", "reviewer"],
+    do: get_in(result, ["candidate_evidence", "tree"]) || "missing"
+
+  defp prior_candidate_tree(_result, _role), do: "not applicable (specialist report)"
+
+  defp prior_agent_findings(result, role) when is_binary(role) and role not in ["coding", "reviewer"] do
+    case get_in(result, ["result", "findings"]) do
+      findings when is_list(findings) and findings != [] ->
+        rendered =
+          findings
+          |> Enum.take(5)
+          |> Enum.map_join("; ", fn finding ->
+            "#{finding["id"]} (#{finding["severity"]}): #{finding["summary"]}"
+          end)
+
+        "Specialist report (agent claim, not independent verification): #{String.slice(rendered, 0, 1_200)}"
+
+      _ ->
+        "Specialist report contains no structured findings."
+    end
+  end
+
+  defp prior_agent_findings(_result, _role), do: ""
+
+  defp valid_prior_execution_evidence?(execution_id, digest, result) do
+    is_binary(execution_id) and String.valid?(execution_id) and String.trim(execution_id) != "" and
+      byte_size(execution_id) <= 128 and is_binary(digest) and Regex.match?(~r/^[0-9a-f]{64}$/, digest) and
+      is_map(result) and is_binary(result["status"]) and byte_size(result["status"]) <= 128
+  end
+
+  defp coordination_issue_fetcher(%State{runner_opts: runner_opts}) when is_list(runner_opts) do
+    case Keyword.get(runner_opts, :coordination_issue_fetcher) do
+      fetcher when is_function(fetcher, 1) -> fetcher
+      _ -> &fetch_coordination_issue/1
+    end
+  end
+
+  defp coordination_issue_fetcher(_state), do: &fetch_coordination_issue/1
+
+  defp maybe_add_coordination_planner(opts, %State{runner_opts: runner_opts}) when is_list(runner_opts) do
+    case Keyword.get(runner_opts, :coordination_planner) do
+      planner when is_function(planner, 2) -> Keyword.put(opts, :planner, planner)
+      _ -> opts
+    end
+  end
+
+  defp maybe_add_coordination_planner(opts, _state), do: opts
+
+  defp apply_coordination_result(state, issue_id, execution_id, entry, worker_reason, {:ok, result}) do
+    action = result["action"]["decision"]["action"]
+
+    case action do
+      "continue" ->
+        apply_coordination_continue(
+          state,
+          issue_id,
+          execution_id,
+          entry,
+          worker_reason,
+          result["action"]["decision"]["prompt"]
+        )
+
+      "request_review" ->
+        apply_coordination_review_handoff(state, issue_id, execution_id, entry)
+
+      "complete" ->
+        apply_coordination_complete(state, issue_id, execution_id, entry, result)
+
+      "delegate" ->
+        apply_coordination_delegate(
+          state,
+          issue_id,
+          execution_id,
+          entry,
+          worker_reason,
+          result["action"]["decision"],
+          "delegate"
+        )
+
+      "reconcile" ->
+        apply_coordination_delegate(
+          state,
+          issue_id,
+          execution_id,
+          entry,
+          worker_reason,
+          result["action"]["decision"],
+          "reconcile"
+        )
+
+      "block" ->
+        apply_coordination_block(state, issue_id, execution_id, entry, result["action"]["decision"]["reason"])
+
+      _ ->
+        block_issue_from_entry(state, issue_id, entry, "coordination returned an unsupported action")
+    end
+  end
+
+  defp apply_coordination_result(state, issue_id, _execution_id, entry, _worker_reason, {:error, reason}) do
+    block_issue_from_entry(state, issue_id, entry, "coordination failed closed: #{inspect(reason)}")
+  end
+
+  defp apply_coordination_complete(state, issue_id, execution_id, entry, result) do
+    case completion_eligibility_check(state, entry.issue) do
+      {:ok, %{"status" => "eligible", "candidate" => candidate}} ->
+        if completion_candidate_matches_action?(result, candidate) do
+          record_qualified_completion(state, issue_id, execution_id, entry)
+        else
+          block_coordination_completion(state, issue_id, execution_id, entry, "completion candidate changed after planning")
+        end
+
+      {:ok, _result} ->
+        block_coordination_completion(state, issue_id, execution_id, entry, "completion evidence is not eligible")
+
+      {:error, reason} ->
+        block_coordination_completion(
+          state,
+          issue_id,
+          execution_id,
+          entry,
+          "completion check failed closed: #{inspect(reason)}"
+        )
+    end
+  end
+
+  defp completion_eligibility_check(%State{runner_opts: runner_opts}, issue) do
+    case Keyword.get(runner_opts, :coordination_eligibility_check) do
+      check when is_function(check, 2) -> check.(issue, "complete")
+      _ -> Eligibility.check(issue, "complete")
+    end
+  end
+
+  defp completion_candidate_matches_action?(result, candidate) when is_map(result) and is_binary(candidate) do
+    evidence = get_in(result, ["action", "context", "evidence"])
+
+    Enum.any?(evidence || [], fn item ->
+      item["kind"] == "candidate" and item["status"] == "independently_reproduced" and
+        item["ref"] == "candidate:" <> candidate
+    end)
+  end
+
+  defp completion_candidate_matches_action?(_result, _candidate), do: false
+
+  defp record_qualified_completion(state, issue_id, execution_id, entry) do
+    case Store.transition(
+           Config.settings!().coordination.state_root,
+           issue_id,
+           execution_id,
+           "completed",
+           execution_id
+         ) do
+      {:ok, _record, _disposition} ->
+        state
+        |> complete_issue(issue_id)
+        |> then(&%{&1 | claimed: MapSet.delete(&1.claimed, issue_id)})
+
+      {:error, reason} ->
+        block_issue_from_entry(state, issue_id, entry, "unable to record qualified completion: #{inspect(reason)}")
+    end
+  end
+
+  defp block_coordination_completion(state, issue_id, execution_id, entry, reason) do
+    case Store.transition(
+           Config.settings!().coordination.state_root,
+           issue_id,
+           execution_id,
+           "blocked",
+           execution_id
+         ) do
+      {:ok, _record, _disposition} ->
+        block_issue_from_entry(state, issue_id, entry, reason)
+
+      {:error, transition_reason} ->
+        block_issue_from_entry(
+          state,
+          issue_id,
+          entry,
+          "#{reason}; unable to persist blocked completion: #{inspect(transition_reason)}"
+        )
+    end
+  end
+
+  defp apply_coordination_continue(state, issue_id, execution_id, entry, worker_reason, prompt) do
+    case Store.transition(
+           Config.settings!().coordination.state_root,
+           issue_id,
+           execution_id,
+           "dispatched",
+           execution_id
+         ) do
+      {:ok, _record, _disposition} ->
+        state = schedule_coordination_followup(state, issue_id, entry, worker_reason, prompt, nil, execution_id)
+        block_unscheduled_coordination_action(state, issue_id, execution_id)
+
+      {:error, reason} ->
+        block_issue_from_entry(state, issue_id, entry, "unable to record coordination dispatch: #{inspect(reason)}")
+    end
+  end
+
+  defp apply_coordination_delegate(state, issue_id, execution_id, entry, worker_reason, decision, action) do
+    message_id = execution_id <> ":" <> action
+    settings = Config.settings!().coordination
+    target_role = decision["target_agent"]
+
+    message = %{
+      "message_id" => message_id,
+      "assignment_id" => issue_id,
+      "sender_execution_id" => execution_id,
+      "recipient_role" => target_role,
+      "recipient_assignment_id" => issue_id,
+      "type" => "task_request",
+      "payload" => %{
+        "source_action_id" => execution_id,
+        "source_role" => settings.role,
+        "prompt" => decision["prompt"],
+        "expected_result" => decision["expected_result"],
+        "scope" => decision["proposed_scope"],
+        "evidence_refs" => decision["evidence_refs"]
+      },
+      "evidence_refs" => decision["evidence_refs"],
+      "policy_version" => "coordination-policy-v1"
+    }
+
+    allowed_targets =
+      cond do
+        settings.delegation_targets != [] -> settings.delegation_targets
+        settings.allow_coding_delegation -> [settings.role]
+        true -> []
+      end
+
+    with true <- target_role in allowed_targets,
+         {:ok, _message, _disposition} <- Store.record_message(settings.state_root, issue_id, message),
+         {:ok, _action, _disposition} <-
+           Store.transition(settings.state_root, issue_id, execution_id, "dispatched", execution_id) do
+      if target_role == settings.role do
+        prompt = delegated_coding_prompt(message_id, decision)
+
+        state =
+          schedule_coordination_followup(
+            state,
+            issue_id,
+            entry,
+            worker_reason,
+            prompt,
+            message_id,
+            execution_id
+          )
+
+        block_unscheduled_coordination_action(state, issue_id, execution_id)
+      else
+        hold_issue_for_delegation(state, issue_id, entry, message_id, target_role)
+      end
+    else
+      false ->
+        block_issue_from_entry(state, issue_id, entry, "delegation is disabled or target is unauthorized")
+
+      {:error, reason} ->
+        block_issue_from_entry(state, issue_id, entry, "unable to persist delegated task: #{inspect(reason)}")
+    end
+  end
+
+  defp hold_issue_for_delegation(state, issue_id, entry, message_id, target_role) do
+    error = "delegation #{message_id} queued for role #{target_role}; awaiting its eligible Symphony lane"
+
+    blocked_entry = %{
+      issue_id: issue_id,
+      identifier: Map.get(entry, :identifier, issue_id),
+      issue: Map.get(entry, :issue),
+      worker_host: Map.get(entry, :worker_host),
+      workspace_path: Map.get(entry, :workspace_path),
+      session_id: running_entry_session_id(entry),
+      coordination_message_id: message_id,
+      error: error,
+      blocked_at: DateTime.utc_now()
+    }
+
+    %{
+      state
+      | running: Map.delete(state.running, issue_id),
+        retry_attempts: Map.delete(state.retry_attempts, issue_id),
+        claimed: MapSet.put(state.claimed, issue_id),
+        blocked: Map.put(state.blocked, issue_id, blocked_entry)
+    }
+  end
+
+  defp hold_completed_delegation(state, issue_id, entry) do
+    message_id = Map.get(entry, :coordination_message_id)
+
+    blocked_entry = %{
+      issue_id: issue_id,
+      identifier: Map.get(entry, :identifier, issue_id),
+      issue: Map.get(entry, :issue),
+      worker_host: Map.get(entry, :worker_host),
+      workspace_path: Map.get(entry, :workspace_path),
+      session_id: running_entry_session_id(entry),
+      coordination_message_id: message_id,
+      error: "delegated task complete; awaiting originating coordinator",
+      blocked_at: DateTime.utc_now()
+    }
+
+    %{
+      state
+      | running: Map.delete(state.running, issue_id),
+        retry_attempts: Map.delete(state.retry_attempts, issue_id),
+        claimed: MapSet.put(state.claimed, issue_id),
+        blocked: Map.put(state.blocked, issue_id, blocked_entry)
+    }
+  end
+
+  defp delegated_coding_prompt(message_id, decision) do
+    scope = Enum.join(decision["proposed_scope"], ", ")
+    references = Enum.join(decision["evidence_refs"], ", ")
+
+    """
+    Delegated coding task #{message_id}:
+
+    #{decision["prompt"]}
+
+    Expected result: #{decision["expected_result"]}
+    Authorized scope: #{scope}
+    Evidence to inspect: #{if references == "", do: "none", else: references}
+
+    Work within the existing assignment and workflow policy. Do not widen its scope or perform review,
+    staging, integration, publication, or deployment actions.
+    """
+    |> String.trim()
+  end
+
+  defp schedule_coordination_followup(state, issue_id, entry, reason, prompt, message_id, action_id)
+
+  defp schedule_coordination_followup(state, issue_id, entry, :normal, prompt, message_id, action_id) do
+    schedule_normal_continuation(
+      state,
+      issue_id,
+      entry,
+      running_entry_session_id(entry),
+      prompt,
+      message_id,
+      action_id
+    )
+  end
+
+  defp schedule_coordination_followup(state, issue_id, entry, reason, prompt, _message_id, _action_id) do
+    retry_agent_down(state, issue_id, entry, running_entry_session_id(entry), reason, prompt)
+  end
+
+  defp apply_coordination_review_handoff(state, issue_id, execution_id, entry) do
+    case Store.transition(
+           Config.settings!().coordination.state_root,
+           issue_id,
+           execution_id,
+           "completed",
+           nil
+         ) do
+      {:ok, _record, _disposition} ->
+        state = complete_issue(state, issue_id)
+        %{state | claimed: MapSet.delete(state.claimed, issue_id)}
+
+      {:error, reason} ->
+        block_issue_from_entry(state, issue_id, entry, "unable to record reviewer handoff: #{inspect(reason)}")
+    end
+  end
+
+  defp apply_coordination_block(state, issue_id, execution_id, entry, reason) do
+    _ = Store.transition(Config.settings!().coordination.state_root, issue_id, execution_id, "blocked", nil)
+    block_issue_from_entry(state, issue_id, entry, "coordination blocked assignment: #{reason}")
+  end
+
+  defp block_unscheduled_coordination_action(state, issue_id, execution_id) do
+    if Map.has_key?(state.retry_attempts, issue_id) do
+      state
+    else
+      _ = Store.transition(Config.settings!().coordination.state_root, issue_id, execution_id, "blocked", nil)
+      state
+    end
+  end
+
+  defp schedule_normal_continuation(
+         state,
+         issue_id,
+         running_entry,
+         session_id,
+         coordination_prompt \\ nil,
+         coordination_message_id \\ nil,
+         coordination_action_id \\ nil
+       ) do
+    prior_attempt = Map.get(state.continuation_attempts, issue_id, 0)
+
+    case Workspace.record_continuation_attempt(running_entry.issue, prior_attempt) do
+      {:ok, attempt} ->
+        _ = Workspace.clear_failure_attempts(running_entry.issue)
+        max_attempts = Config.settings!().agent.max_continuation_retries
+
+        Logger.info("Agent task completed for issue_id=#{issue_id} session_id=#{session_id}; scheduling active-state continuation check attempt=#{attempt} limit=#{max_attempts}")
+
+        state
+        |> put_continuation_attempt(issue_id, attempt)
+        |> complete_issue(issue_id)
+        |> schedule_issue_retry(issue_id, 1, %{
+          identifier: running_entry.identifier,
+          issue_url: running_entry.issue.url,
+          session_id: session_id,
+          delay_type: :continuation,
+          coordination_prompt: coordination_prompt,
+          coordination_message_id: coordination_message_id,
+          coordination_action_id: coordination_action_id,
+          worker_host: Map.get(running_entry, :worker_host),
+          workspace_path: Map.get(running_entry, :workspace_path)
+        })
+
+      {:error, reason} ->
+        block_issue_from_entry(state, issue_id, running_entry, "unable to persist continuation budget: #{inspect(reason)}")
+    end
+  end
+
+  defp handle_abnormal_agent_down({:workspace_hook_skipped, reason}, state, issue_id, running_entry, session_id) do
     Logger.info("Agent dispatch skipped before Codex for #{issue_context(running_entry.issue)} session_id=#{session_id} reason=#{inspect(reason)}")
     release_issue_claim(state, issue_id)
   end
 
-  defp handle_agent_down(reason, state, issue_id, running_entry, session_id) do
+  defp handle_abnormal_agent_down(reason, state, issue_id, running_entry, session_id) do
     if input_required_blocker?(running_entry) do
       block_input_required_agent_down(state, issue_id, running_entry, session_id, reason)
     else
@@ -268,7 +1013,7 @@ defmodule SymphonyElixir.Orchestrator do
     block_issue_from_entry(state, issue_id, running_entry, error)
   end
 
-  defp retry_agent_down(state, issue_id, running_entry, session_id, reason) do
+  defp retry_agent_down(state, issue_id, running_entry, session_id, reason, coordination_prompt \\ nil) do
     Logger.warning("Agent task exited for issue_id=#{issue_id} session_id=#{session_id} reason=#{inspect(reason)}; scheduling retry")
 
     next_attempt = next_retry_attempt_from_running(running_entry)
@@ -281,6 +1026,7 @@ defmodule SymphonyElixir.Orchestrator do
         identifier: running_entry.identifier,
         issue_url: running_entry.issue.url,
         error: "agent exited: #{inspect(reason)}",
+        coordination_prompt: coordination_prompt,
         worker_host: Map.get(running_entry, :worker_host),
         workspace_path: Map.get(running_entry, :workspace_path)
       },
@@ -421,6 +1167,17 @@ defmodule SymphonyElixir.Orchestrator do
   def should_dispatch_issue_for_test(%Issue{} = issue, %State{} = state) do
     should_dispatch_issue?(issue, state, active_state_set(), terminal_state_set())
   end
+
+  @doc false
+  @spec coordination_dispatch_preflight_for_test(String.t(), String.t() | nil) ::
+          :ok | {:error, String.t()}
+  def coordination_dispatch_preflight_for_test(assignment_id, coordination_action_id)
+      when is_binary(assignment_id) and (is_binary(coordination_action_id) or is_nil(coordination_action_id)) do
+    coordination_dispatch_preflight(assignment_id, coordination_action_id)
+  end
+
+  @spec pending_delegation_for_test(Issue.t()) :: :none | {:ok, map(), String.t()} | {:error, term()}
+  def pending_delegation_for_test(%Issue{} = issue), do: pending_delegation(issue)
 
   @doc false
   @spec revalidate_issue_for_dispatch_for_test(Issue.t(), ([String.t()] -> term())) ::
@@ -578,11 +1335,50 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp refresh_blocked_issue_state(%State{} = state, %Issue{} = issue) do
     case Map.get(state.blocked, issue.id) do
+      %{coordination_message_id: message_id} when is_binary(message_id) ->
+        case completed_specialist_report(issue) do
+          {:ok, %{"message_id" => ^message_id}, _entry}
+          when is_map_key(state.coordination_pending, issue.id) ->
+            update_blocked_issue(state, issue)
+
+          {:ok, %{"message_id" => ^message_id}, entry} ->
+            start_specialist_coordination(state, issue, entry)
+
+          {:error, reason} ->
+            block_issue_from_entry(
+              state,
+              issue.id,
+              Map.get(state.blocked, issue.id),
+              "specialist result invalid: #{inspect(reason)}"
+            )
+
+          :none ->
+            update_blocked_issue(state, issue)
+        end
+
       %{issue: _} = blocked_entry ->
         %{state | blocked: Map.put(state.blocked, issue.id, %{blocked_entry | issue: issue})}
 
       _ ->
         state
+    end
+  end
+
+  defp update_blocked_issue(state, issue),
+    do: %{state | blocked: Map.update!(state.blocked, issue.id, &Map.put(&1, :issue, issue))}
+
+  defp outbound_delegation_pending?(assignment_id) do
+    settings = Config.settings!().coordination
+
+    case Store.list_messages(settings.state_root, assignment_id) do
+      {:ok, messages} ->
+        Enum.any?(messages, fn message ->
+          message["type"] == "task_request" and message["status"] in ["queued", "delivered"] and
+            message["recipient_role"] != settings.role
+        end)
+
+      {:error, _reason} ->
+        false
     end
   end
 
@@ -862,14 +1658,353 @@ defmodule SymphonyElixir.Orchestrator do
     issues
     |> sort_issues_for_dispatch()
     |> Enum.reduce(state, fn issue, state_acc ->
-      if should_dispatch_issue?(issue, state_acc, active_states, terminal_states) and
-           eligible_for_dispatch?(issue) do
-        dispatch_issue(state_acc, issue)
-      else
-        log_dispatch_skip(issue, state_acc, active_states, terminal_states)
-        state_acc
-      end
+      dispatch_or_recover_issue(issue, state_acc, active_states, terminal_states)
     end)
+  end
+
+  defp dispatch_or_recover_issue(issue, %State{retry_attempts: retries} = state, _active_states, _terminal_states)
+       when is_map_key(retries, issue.id),
+       do: state
+
+  defp dispatch_or_recover_issue(issue, state, active_states, terminal_states) do
+    case coordination_completion_state(issue) do
+      :completed ->
+        state
+        |> complete_issue(issue.id)
+        |> then(&%{&1 | claimed: MapSet.delete(&1.claimed, issue.id)})
+
+      {:error, reason} ->
+        block_issue_from_entry(state, issue.id, issue_entry(issue), "coordination state unreadable: #{inspect(reason)}")
+
+      :not_completed ->
+        dispatch_or_recover_incomplete_issue(issue, state, active_states, terminal_states)
+    end
+  end
+
+  defp dispatch_or_recover_incomplete_issue(issue, state, active_states, terminal_states) do
+    case pending_delegation(issue) do
+      {:ok, message, action_id} ->
+        dispatch_pending_delegation(state, issue, message, action_id)
+
+      :none ->
+        dispatch_without_delegation(state, issue, active_states, terminal_states)
+
+      {:error, reason} ->
+        block_issue_from_entry(
+          state,
+          issue.id,
+          issue_entry(issue),
+          "delegation state unreadable: #{inspect(reason)}"
+        )
+    end
+  end
+
+  defp coordination_completion_state(%Issue{id: issue_id}) do
+    settings = Config.settings!().coordination
+
+    if settings.enabled do
+      case Store.list_actions(settings.state_root, issue_id) do
+        {:ok, actions} ->
+          completed_coordination_action?(actions)
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    else
+      :not_completed
+    end
+  end
+
+  defp completed_coordination_action?(actions) do
+    if Enum.any?(actions, &(&1["status"] == "completed" and get_in(&1, ["decision", "action"]) == "complete")),
+      do: :completed,
+      else: :not_completed
+  end
+
+  defp dispatch_pending_delegation(state, issue, message, action_id) do
+    state = release_completed_delegation_hold(state, issue.id, message["message_id"])
+    dispatchable? = should_dispatch_issue?(issue, state, active_state_set(), terminal_state_set())
+
+    if dispatchable? and eligible_for_dispatch?(issue) do
+      dispatch_issue(
+        state,
+        issue,
+        nil,
+        nil,
+        delegated_message_prompt(message),
+        message["message_id"],
+        action_id,
+        true
+      )
+    else
+      state
+    end
+  end
+
+  defp release_completed_delegation_hold(state, issue_id, new_message_id) do
+    case Map.get(state.blocked, issue_id) do
+      %{coordination_message_id: old_message_id}
+      when is_binary(old_message_id) and old_message_id != new_message_id ->
+        if acknowledged_message?(issue_id, old_message_id),
+          do: release_issue_claim(state, issue_id),
+          else: state
+
+      _ ->
+        state
+    end
+  end
+
+  defp acknowledged_message?(assignment_id, message_id) do
+    case Store.list_messages(Config.settings!().coordination.state_root, assignment_id) do
+      {:ok, messages} ->
+        Enum.any?(messages, &(&1["message_id"] == message_id and &1["status"] == "acknowledged"))
+
+      {:error, _reason} ->
+        false
+    end
+  end
+
+  defp dispatch_without_delegation(state, issue, active_states, terminal_states) do
+    case completed_specialist_report(issue) do
+      {:ok, _message, execution_entry} ->
+        if Map.has_key?(state.coordination_pending, issue.id),
+          do: state,
+          else: start_specialist_coordination(state, issue, execution_entry)
+
+      :none ->
+        dispatch_after_coordination_recovery(state, issue, active_states, terminal_states)
+
+      {:error, reason} ->
+        block_issue_from_entry(state, issue.id, issue_entry(issue), "specialist result invalid: #{inspect(reason)}")
+    end
+  end
+
+  defp dispatch_after_coordination_recovery(state, issue, active_states, terminal_states) do
+    case coordination_recovery_action(issue) do
+      :clear ->
+        dispatch_if_eligible(issue, state, active_states, terminal_states)
+
+      {:pending, status} ->
+        if outbound_delegation_pending?(issue.id),
+          do: state,
+          else: block_issue_from_entry(state, issue.id, issue_entry(issue), recovery_error(status))
+
+      {:error, reason} ->
+        block_issue_from_entry(state, issue.id, issue_entry(issue), "coordination state unreadable: #{inspect(reason)}")
+    end
+  end
+
+  defp recovery_error(status),
+    do: "unresolved coordination action after restart (#{status}); operator reconciliation required"
+
+  defp pending_delegation(%Issue{id: assignment_id}) when is_binary(assignment_id) do
+    settings = Config.settings!().coordination
+
+    if settings.accept_delegations,
+      do: find_pending_delegation(settings, assignment_id),
+      else: :none
+  end
+
+  defp pending_delegation(_issue), do: :none
+
+  defp find_pending_delegation(settings, assignment_id) do
+    with {:ok, messages} <- Store.list_messages(settings.state_root, assignment_id),
+         message when is_map(message) <- queued_delegation(messages, settings, assignment_id),
+         {:ok, action_id} <- delegation_action_id(message),
+         {:ok, %{"request_id" => ^action_id, "status" => "dispatched"}} <-
+           Store.recoverable_action(settings.state_root, assignment_id) do
+      {:ok, message, action_id}
+    else
+      nil -> :none
+      {:error, reason} -> {:error, reason}
+      {:ok, _other_action} -> :none
+      _ -> :none
+    end
+  end
+
+  defp queued_delegation(messages, settings, assignment_id) do
+    Enum.find(messages, fn message ->
+      message["status"] == "queued" and message["type"] == "task_request" and
+        message["recipient_role"] == settings.role and
+        message["recipient_assignment_id"] == assignment_id
+    end)
+  end
+
+  defp delegation_action_id(message) do
+    action_id = get_in(message, ["payload", "source_action_id"])
+
+    cond do
+      not valid_delegation_payload?(message["payload"]) -> {:error, :invalid_delegation_payload}
+      is_binary(action_id) -> {:ok, action_id}
+      true -> {:error, :invalid_delegation_payload}
+    end
+  end
+
+  defp valid_delegation_payload?(payload) when is_map(payload) do
+    Enum.sort(Map.keys(payload)) ==
+      Enum.sort(["source_action_id", "source_role", "prompt", "expected_result", "scope", "evidence_refs"]) and
+      valid_bounded_text?(payload["source_action_id"], 128) and
+      valid_bounded_text?(payload["source_role"], 128) and
+      valid_bounded_text?(payload["prompt"], 8_000) and
+      valid_bounded_text?(payload["expected_result"], 2_000) and
+      valid_bounded_text_list?(payload["scope"], 50, 512) and
+      valid_bounded_text_list?(payload["evidence_refs"], 30, 256)
+  end
+
+  defp valid_delegation_payload?(_payload), do: false
+
+  defp valid_bounded_text?(value, max_bytes) when is_binary(value),
+    do: String.valid?(value) and String.trim(value) != "" and byte_size(value) <= max_bytes
+
+  defp valid_bounded_text?(_value, _max_bytes), do: false
+
+  defp valid_bounded_text_list?(values, max_items, max_bytes)
+       when is_list(values) and length(values) <= max_items do
+    Enum.all?(values, &valid_bounded_text?(&1, max_bytes)) and length(values) == length(Enum.uniq(values))
+  end
+
+  defp valid_bounded_text_list?(_values, _max_items, _max_bytes), do: false
+
+  defp delegated_message_prompt(message) do
+    payload = message["payload"]
+    scope = payload |> Map.get("scope", []) |> Enum.join(", ")
+    evidence = message |> Map.get("evidence_refs", []) |> Enum.join(", ")
+
+    """
+    Delegated task #{message["message_id"]} from execution #{message["sender_execution_id"]}:
+
+    #{payload["prompt"]}
+
+    Expected result: #{payload["expected_result"]}
+    Authorized scope: #{scope}
+    Evidence to inspect: #{if evidence == "", do: "none", else: evidence}
+
+    This is a specialist investigation handoff. Return bounded findings and evidence references with
+    candidate set to null; the originating coordinator will decide what to do next. Work within this
+    lane's existing workflow policy. Do not widen scope or perform review, staging, integration,
+    publication, or deployment actions.
+    """
+    |> String.trim()
+  end
+
+  defp completed_specialist_report(%Issue{id: assignment_id}) do
+    settings = Config.settings!().coordination
+
+    with true <- settings.enabled,
+         {:ok, messages} <- Store.list_messages(settings.state_root, assignment_id),
+         {:ok, actions} <- Store.list_actions(settings.state_root, assignment_id),
+         {:ok, results} <- Store.list_agent_results(settings.state_root, assignment_id),
+         message when is_map(message) <- unprocessed_specialist_message(messages, actions, settings.role),
+         {:ok, action_id} <- delegation_action_id(message),
+         true <- action_id == get_in(message, ["payload", "source_action_id"]),
+         execution_id when is_binary(execution_id) <- message["delivered_by"],
+         result_record when is_map(result_record) <- Enum.find(results, &(&1["execution_id"] == execution_id)),
+         {:ok, agent_result} <- validated_specialist_result(result_record, assignment_id, message) do
+      session_id = get_in(result_record, ["result", "session_id"]) || "n/a"
+
+      entry = %{
+        issue: nil,
+        identifier: nil,
+        execution_id: execution_id,
+        session_id: session_id,
+        workspace_path: nil,
+        coordination_message_id: message["message_id"],
+        coordination_trigger: :specialist_report,
+        agent_result: %{"status" => "valid", "result" => agent_result},
+        codex_total_tokens: get_in(result_record, ["result", "token_total"]) || 0,
+        codex_input_tokens: 0,
+        codex_output_tokens: 0
+      }
+
+      {:ok, message, entry}
+    else
+      false -> :none
+      nil -> :none
+      {:error, reason} -> {:error, reason}
+      _ -> :none
+    end
+  end
+
+  defp unprocessed_specialist_message(messages, actions, source_role) do
+    messages
+    |> Enum.filter(fn message ->
+      payload = message["payload"]
+
+      message["status"] == "acknowledged" and message["type"] == "task_request" and
+        is_map(payload) and payload["source_role"] == source_role and
+        message["recipient_role"] != source_role and is_binary(message["delivered_by"])
+    end)
+    |> Enum.find(fn message ->
+      execution_id = message["delivered_by"]
+      source_action_id = get_in(message, ["payload", "source_action_id"])
+
+      Enum.any?(actions, fn action ->
+        action["request_id"] == source_action_id and action["status"] == "completed"
+      end) and not Enum.any?(actions, &(&1["request_id"] == execution_id))
+    end)
+  end
+
+  defp validated_specialist_result(result_record, assignment_id, message) do
+    agent_result = get_in(result_record, ["result", "result"])
+    role = message["recipient_role"]
+
+    cond do
+      is_map(agent_result) and agent_result["candidate"] != nil ->
+        :none
+
+      is_map(agent_result) and is_binary(role) ->
+        case AgentResult.validate(agent_result, assignment_id, [role]) do
+          {:ok, validated} -> {:ok, validated}
+          _ -> {:error, :invalid_structured_specialist_report}
+        end
+
+      true ->
+        {:error, :invalid_structured_specialist_report}
+    end
+  end
+
+  defp start_specialist_coordination(state, issue, entry) do
+    entry = %{entry | issue: issue, identifier: issue.identifier}
+
+    case start_coordination_evaluation(state, issue.id, entry, entry.session_id, :normal) do
+      {:started, next_state} -> next_state
+      {:error, reason} -> block_issue_from_entry(state, issue.id, entry, reason)
+    end
+  end
+
+  defp release_specialist_hold(state, issue_id, %{coordination_trigger: :specialist_report}) do
+    %{
+      state
+      | blocked: Map.delete(state.blocked, issue_id),
+        claimed: MapSet.delete(state.claimed, issue_id)
+    }
+  end
+
+  defp release_specialist_hold(state, _issue_id, _entry), do: state
+
+  defp dispatch_if_eligible(issue, state, active_states, terminal_states) do
+    if should_dispatch_issue?(issue, state, active_states, terminal_states) and eligible_for_dispatch?(issue) do
+      dispatch_issue(state, issue)
+    else
+      log_dispatch_skip(issue, state, active_states, terminal_states)
+      state
+    end
+  end
+
+  defp issue_entry(issue), do: %{issue: issue, identifier: issue.identifier}
+
+  defp coordination_recovery_action(%Issue{id: issue_id}) do
+    settings = Config.settings!().coordination
+
+    if settings.enabled do
+      case Store.recoverable_action(settings.state_root, issue_id) do
+        {:ok, nil} -> :clear
+        {:ok, action} -> {:pending, action["status"]}
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      :clear
+    end
   end
 
   defp log_dispatch_skip(%Issue{} = issue, %State{} = state, active_states, terminal_states) do
@@ -1070,16 +2205,72 @@ defmodule SymphonyElixir.Orchestrator do
     |> MapSet.new()
   end
 
-  defp dispatch_issue(%State{} = state, issue, attempt \\ nil, preferred_worker_host \\ nil) do
-    case refresh_issue_for_dispatch(issue) do
-      {:ok, %Issue{} = refreshed_issue} ->
-        do_dispatch_issue(state, refreshed_issue, attempt, preferred_worker_host)
+  defp dispatch_issue(
+         %State{} = state,
+         issue,
+         attempt \\ nil,
+         preferred_worker_host \\ nil,
+         coordination_prompt \\ nil,
+         coordination_message_id \\ nil,
+         coordination_action_id \\ nil,
+         coordination_incoming_delegation \\ false
+       ) do
+    case coordination_dispatch_preflight(issue.id, coordination_action_id) do
+      :ok ->
+        case refresh_issue_for_dispatch(issue) do
+          {:ok, %Issue{} = refreshed_issue} ->
+            do_dispatch_issue(
+              state,
+              refreshed_issue,
+              attempt,
+              preferred_worker_host,
+              coordination_prompt,
+              coordination_message_id,
+              coordination_action_id,
+              coordination_incoming_delegation
+            )
 
-      {:skip, _reason} ->
-        state
+          {:skip, _reason} ->
+            state
 
-      {:error, _reason} ->
-        state
+          {:error, _reason} ->
+            state
+        end
+
+      {:error, reason} ->
+        block_issue_from_entry(state, issue.id, issue_entry(issue), reason)
+    end
+  end
+
+  defp coordination_dispatch_preflight(assignment_id, coordination_action_id) do
+    settings = Config.settings!().coordination
+
+    case Store.recoverable_action(settings.state_root, assignment_id) do
+      {:ok, nil} when is_nil(coordination_action_id) ->
+        :ok
+
+      {:ok, %{"request_id" => request_id, "status" => "dispatched"}}
+      when request_id == coordination_action_id and is_binary(coordination_action_id) ->
+        :ok
+
+      {:ok, action} ->
+        mark_coordination_action_uncertain(settings.state_root, assignment_id, action)
+
+      {:error, reason} ->
+        {:error, "coordination recovery preflight failed: #{inspect(reason)}"}
+    end
+  end
+
+  defp mark_coordination_action_uncertain(root, assignment_id, action) do
+    request_id = action["request_id"]
+    execution_id = action["execution_id"]
+
+    case Store.transition(root, assignment_id, request_id, "uncertain", execution_id) do
+      {:ok, _record, _disposition} ->
+        {:error, "coordination action #{request_id} has an uncertain dispatch outcome; reconcile before retrying"}
+
+      {:error, reason} ->
+        {:error, "coordination action #{request_id} requires recovery and could not be marked uncertain: #{inspect(reason)}"}
     end
   end
 
@@ -1103,7 +2294,16 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
-  defp do_dispatch_issue(%State{} = state, issue, attempt, preferred_worker_host) do
+  defp do_dispatch_issue(
+         %State{} = state,
+         issue,
+         attempt,
+         preferred_worker_host,
+         coordination_prompt,
+         coordination_message_id,
+         coordination_action_id,
+         coordination_incoming_delegation
+       ) do
     continuation_exceeded? =
       Workspace.continuation_attempts(issue) > Config.settings!().agent.max_continuation_retries
 
@@ -1132,73 +2332,153 @@ defmodule SymphonyElixir.Orchestrator do
             state
 
           worker_host ->
-            spawn_issue_on_worker_host(state, issue, attempt, recipient, worker_host)
+            spawn_issue_on_worker_host(
+              state,
+              issue,
+              attempt,
+              recipient,
+              worker_host,
+              %{
+                prompt: coordination_prompt,
+                message_id: coordination_message_id,
+                action_id: coordination_action_id,
+                incoming_delegation: coordination_incoming_delegation
+              }
+            )
         end
     end
   end
 
-  defp spawn_issue_on_worker_host(%State{} = state, issue, attempt, recipient, worker_host) do
-    case Task.Supervisor.start_child(state.task_supervisor, fn ->
-           state.agent_runner.run(
-             issue,
-             recipient,
-             [attempt: attempt, worker_host: worker_host] ++ state.runner_opts
-           )
-         end) do
-      {:ok, pid} ->
-        ref = Process.monitor(pid)
+  defp spawn_issue_on_worker_host(
+         %State{} = state,
+         issue,
+         attempt,
+         recipient,
+         worker_host,
+         coordination
+       ) do
+    coordination_prompt = coordination.prompt
+    coordination_message_id = coordination.message_id
+    coordination_action_id = coordination.action_id
+    coordination_incoming_delegation = coordination.incoming_delegation
+    execution_id = new_execution_id()
 
-        Logger.info("Dispatching issue to agent: #{issue_context(issue)} pid=#{inspect(pid)} attempt=#{inspect(attempt)} worker_host=#{worker_host || "local"}")
+    with :ok <- claim_coordination_message(issue.id, coordination_message_id, execution_id),
+         {:ok, pid} <-
+           Task.Supervisor.start_child(state.task_supervisor, fn ->
+             state.agent_runner.run(
+               issue,
+               recipient,
+               [
+                 attempt: attempt,
+                 worker_host: worker_host,
+                 coordination_prompt: coordination_prompt,
+                 coordination_role: Config.settings!().coordination.role,
+                 require_agent_result: is_binary(coordination_message_id)
+               ] ++ state.runner_opts
+             )
+           end) do
+      ref = Process.monitor(pid)
 
-        running =
-          Map.put(state.running, issue.id, %{
-            pid: pid,
-            ref: ref,
-            identifier: issue.identifier,
-            issue: issue,
-            worker_host: worker_host,
-            workspace_path: nil,
-            session_id: nil,
-            last_codex_message: nil,
-            recent_codex_logs: [],
-            last_codex_timestamp: nil,
-            last_codex_event: nil,
-            codex_app_server_pid: nil,
-            codex_input_tokens: 0,
-            codex_output_tokens: 0,
-            codex_total_tokens: 0,
-            codex_last_reported_input_tokens: 0,
-            codex_last_reported_output_tokens: 0,
-            codex_last_reported_total_tokens: 0,
-            turn_count: 0,
-            retry_attempt: normalize_retry_attempt(attempt),
-            started_at: DateTime.utc_now()
-          })
+      Logger.info("Dispatching issue to agent: #{issue_context(issue)} pid=#{inspect(pid)} attempt=#{inspect(attempt)} worker_host=#{worker_host || "local"}")
 
-        %{
-          state
-          | running: running,
-            claimed: MapSet.put(state.claimed, issue.id),
-            retry_attempts: Map.delete(state.retry_attempts, issue.id)
-        }
+      running =
+        Map.put(state.running, issue.id, %{
+          pid: pid,
+          ref: ref,
+          identifier: issue.identifier,
+          issue: issue,
+          worker_host: worker_host,
+          workspace_path: nil,
+          session_id: nil,
+          last_codex_message: nil,
+          recent_codex_logs: [],
+          last_codex_timestamp: nil,
+          last_codex_event: nil,
+          codex_app_server_pid: nil,
+          codex_input_tokens: 0,
+          codex_output_tokens: 0,
+          codex_total_tokens: 0,
+          codex_last_reported_input_tokens: 0,
+          codex_last_reported_output_tokens: 0,
+          codex_last_reported_total_tokens: 0,
+          turn_count: 0,
+          execution_id: execution_id,
+          coordination_message_id: coordination_message_id,
+          coordination_action_id: coordination_action_id,
+          coordination_incoming_delegation: coordination_incoming_delegation,
+          retry_attempt: normalize_retry_attempt(attempt),
+          started_at: DateTime.utc_now()
+        })
 
+      %{
+        state
+        | running: running,
+          claimed: MapSet.put(state.claimed, issue.id),
+          retry_attempts: Map.delete(state.retry_attempts, issue.id)
+      }
+    else
       {:error, reason} ->
-        Logger.error("Unable to spawn agent for #{issue_context(issue)}: #{inspect(reason)}")
-        next_attempt = if is_integer(attempt), do: attempt + 1, else: nil
-
-        retry_failure(
+        handle_worker_spawn_failure(
           state,
-          issue.id,
-          next_attempt,
-          %{
-            identifier: issue.identifier,
-            issue_url: issue.url,
-            error: "failed to spawn agent: #{inspect(reason)}",
-            worker_host: worker_host
-          },
-          %{issue: issue, identifier: issue.identifier, worker_host: worker_host}
+          issue,
+          attempt,
+          worker_host,
+          coordination_message_id,
+          coordination_action_id,
+          reason
         )
     end
+  end
+
+  defp handle_worker_spawn_failure(state, issue, _attempt, _worker_host, message_id, action_id, reason)
+       when is_binary(message_id) do
+    block_delegation_handoff(issue.id, message_id, action_id)
+    block_issue_from_entry(state, issue.id, issue_entry(issue), "delegated coding execution could not start: #{inspect(reason)}")
+  end
+
+  defp handle_worker_spawn_failure(state, issue, attempt, worker_host, _message_id, _action_id, reason) do
+    Logger.error("Unable to spawn agent for #{issue_context(issue)}: #{inspect(reason)}")
+    next_attempt = if is_integer(attempt), do: attempt + 1, else: nil
+
+    retry_failure(
+      state,
+      issue.id,
+      next_attempt,
+      %{
+        identifier: issue.identifier,
+        issue_url: issue.url,
+        error: "failed to spawn agent: #{inspect(reason)}",
+        worker_host: worker_host
+      },
+      %{issue: issue, identifier: issue.identifier, worker_host: worker_host}
+    )
+  end
+
+  defp claim_coordination_message(_assignment_id, nil, _execution_id), do: :ok
+
+  defp claim_coordination_message(assignment_id, message_id, execution_id) do
+    role = Config.settings!().coordination.role
+
+    case Store.claim_message(
+           Config.settings!().coordination.state_root,
+           assignment_id,
+           message_id,
+           role,
+           execution_id
+         ) do
+      {:ok, _message, _disposition} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp block_delegation_handoff(assignment_id, message_id, action_id) do
+    root = Config.settings!().coordination.state_root
+    _ = Store.transition_message(root, assignment_id, message_id, "blocked")
+
+    if is_binary(action_id),
+      do: Store.transition(root, assignment_id, action_id, "blocked", nil),
+      else: :ok
   end
 
   defp revalidate_issue_for_dispatch(%Issue{id: issue_id}, issue_fetcher, terminal_states)
@@ -1335,6 +2615,9 @@ defmodule SymphonyElixir.Orchestrator do
     worker_host = pick_retry_worker_host(previous_retry, metadata)
     workspace_path = pick_retry_workspace_path(previous_retry, metadata)
     session_id = pick_retry_session_id(previous_retry, metadata)
+    coordination_prompt = Map.get(metadata, :coordination_prompt) || Map.get(previous_retry, :coordination_prompt)
+    coordination_message_id = Map.get(metadata, :coordination_message_id) || Map.get(previous_retry, :coordination_message_id)
+    coordination_action_id = Map.get(metadata, :coordination_action_id) || Map.get(previous_retry, :coordination_action_id)
 
     if is_reference(old_timer) do
       Process.cancel_timer(old_timer)
@@ -1359,7 +2642,10 @@ defmodule SymphonyElixir.Orchestrator do
             error: error,
             worker_host: worker_host,
             workspace_path: workspace_path,
-            session_id: session_id
+            session_id: session_id,
+            coordination_prompt: coordination_prompt,
+            coordination_message_id: coordination_message_id,
+            coordination_action_id: coordination_action_id
           })
     }
   end
@@ -1373,7 +2659,10 @@ defmodule SymphonyElixir.Orchestrator do
           error: Map.get(retry_entry, :error),
           worker_host: Map.get(retry_entry, :worker_host),
           workspace_path: Map.get(retry_entry, :workspace_path),
-          session_id: Map.get(retry_entry, :session_id)
+          session_id: Map.get(retry_entry, :session_id),
+          coordination_prompt: Map.get(retry_entry, :coordination_prompt),
+          coordination_message_id: Map.get(retry_entry, :coordination_message_id),
+          coordination_action_id: Map.get(retry_entry, :coordination_action_id)
         }
 
         {:ok, attempt, metadata, %{state | retry_attempts: Map.delete(state.retry_attempts, issue_id)}}
@@ -1513,7 +2802,17 @@ defmodule SymphonyElixir.Orchestrator do
          worker_slots_available?(state, metadata[:worker_host]) do
       case refresh_issue_for_dispatch(issue) do
         {:ok, %Issue{} = refreshed_issue} ->
-          {:noreply, do_dispatch_issue(state, refreshed_issue, attempt, metadata[:worker_host])}
+          {:noreply,
+           do_dispatch_issue(
+             state,
+             refreshed_issue,
+             attempt,
+             metadata[:worker_host],
+             metadata[:coordination_prompt],
+             metadata[:coordination_message_id],
+             metadata[:coordination_action_id],
+             false
+           )}
 
         {:skip, :missing} ->
           {:noreply, release_issue_claim(state, issue.id)}
@@ -1705,6 +3004,145 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp running_entry_session_id(_running_entry), do: "n/a"
 
+  defp persist_worker_agent_result(
+         %{issue: %Issue{id: assignment_id}, execution_id: execution_id} = entry,
+         worker_reason
+       )
+       when is_binary(assignment_id) and is_binary(execution_id) do
+    coordination = Config.settings!().coordination
+
+    if coordination.enabled or is_binary(Map.get(entry, :coordination_action_id)) or
+         is_binary(Map.get(entry, :coordination_message_id)),
+       do: persist_coordination_result(coordination.state_root, assignment_id, execution_id, entry, worker_reason),
+       else: :ok
+  end
+
+  defp persist_worker_agent_result(_entry, _worker_reason), do: :ok
+
+  defp persist_coordination_result(state_root, assignment_id, execution_id, entry, worker_reason) do
+    record = build_agent_result_record(entry)
+
+    with {:ok, _stored, _disposition} <-
+           Store.record_agent_result(state_root, assignment_id, execution_id, record),
+         :ok <- resolve_delegation_handoff(state_root, assignment_id, execution_id, entry, worker_reason),
+         :ok <- complete_dispatched_coordination_actions(state_root, assignment_id, entry, worker_reason) do
+      :ok
+    else
+      {:error, reason} ->
+        Logger.error(
+          "Failed to persist coordination result issue_id=#{assignment_id} " <>
+            "execution_id=#{execution_id} reason=#{inspect(reason)}"
+        )
+
+        {:error, "unable to persist/reconcile coordination result: #{inspect(reason)}"}
+    end
+  end
+
+  defp resolve_delegation_handoff(root, assignment_id, execution_id, entry, worker_reason) do
+    message_id = Map.get(entry, :coordination_message_id)
+
+    if is_nil(message_id) do
+      :ok
+    else
+      resolve_delegated_message(root, assignment_id, execution_id, message_id, worker_reason)
+    end
+  end
+
+  defp resolve_delegated_message(root, assignment_id, execution_id, message_id, worker_reason) do
+    case worker_reason do
+      :normal ->
+        case Store.acknowledge_message(root, assignment_id, message_id, execution_id) do
+          {:ok, _message, _disposition} -> :ok
+          {:error, reason} -> {:error, {:delegation_acknowledgement_failed, reason}}
+        end
+
+      _ ->
+        case Store.transition_message(root, assignment_id, message_id, "blocked") do
+          {:ok, _message, _disposition} -> :ok
+          {:error, reason} -> {:error, {:delegation_block_failed, reason}}
+        end
+    end
+  end
+
+  defp complete_dispatched_coordination_actions(root, assignment_id, entry, worker_reason) do
+    case Map.get(entry, :coordination_message_id) do
+      nil -> Store.complete_dispatched_actions(root, assignment_id)
+      _message_id -> complete_delegated_coordination_action(root, assignment_id, entry, worker_reason)
+    end
+  end
+
+  defp complete_delegated_coordination_action(root, assignment_id, entry, :normal) do
+    Store.transition(root, assignment_id, entry.coordination_action_id, "completed", nil)
+    |> case do
+      {:ok, _action, _disposition} -> :ok
+      {:error, reason} -> {:error, {:delegation_action_completion_failed, reason}}
+    end
+  end
+
+  defp complete_delegated_coordination_action(root, assignment_id, entry, _worker_reason) do
+    Store.transition(root, assignment_id, entry.coordination_action_id, "blocked", nil)
+    |> case do
+      {:ok, _action, _disposition} -> :ok
+      {:error, reason} -> {:error, {:delegation_action_block_failed, reason}}
+    end
+  end
+
+  defp build_agent_result_record(entry) do
+    record =
+      case Map.get(entry, :agent_result) do
+        %{"status" => "valid", "result" => result} ->
+          build_verified_agent_result_record(result, entry)
+
+        %{"status" => "invalid_result"} ->
+          %{"status" => "invalid_result", "result" => nil, "session_id" => Map.get(entry, :session_id)}
+
+        _ ->
+          %{"status" => "unstructured_result", "result" => nil, "session_id" => Map.get(entry, :session_id)}
+      end
+
+    Map.merge(record, token_usage_record(entry))
+  end
+
+  defp token_usage_record(entry) do
+    total_tokens = Map.get(entry, :codex_total_tokens, 0)
+    input_tokens = Map.get(entry, :codex_input_tokens, 0)
+    output_tokens = Map.get(entry, :codex_output_tokens, 0)
+    fallback_total = input_tokens + output_tokens
+    token_total = if total_tokens > 0, do: total_tokens, else: fallback_total
+
+    %{"token_total" => token_total, "token_usage_known" => token_total > 0}
+  end
+
+  defp build_verified_agent_result_record(result, entry) do
+    verification =
+      case result["candidate"] do
+        %{} = candidate -> Candidate.verify(candidate, Map.get(entry, :workspace_path) || "")
+        nil -> {:error, :candidate_missing}
+      end
+
+    case verification do
+      {:ok, evidence} ->
+        %{
+          "status" => "agent_claim",
+          "result" => result,
+          "candidate_evidence" => evidence,
+          "session_id" => Map.get(entry, :session_id)
+        }
+
+      {:error, reason} ->
+        %{
+          "status" => "agent_claim_unverified",
+          "result" => result,
+          "candidate_verification_error" => inspect(reason),
+          "session_id" => Map.get(entry, :session_id)
+        }
+    end
+  end
+
+  defp new_execution_id do
+    :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
+  end
+
   defp issue_context(%Issue{id: issue_id, identifier: identifier}) do
     "issue_id=#{issue_id} issue_identifier=#{identifier}"
   end
@@ -1862,6 +3300,7 @@ defmodule SymphonyElixir.Orchestrator do
     last_reported_output = Map.get(running_entry, :codex_last_reported_output_tokens, 0)
     last_reported_total = Map.get(running_entry, :codex_last_reported_total_tokens, 0)
     turn_count = Map.get(running_entry, :turn_count, 0)
+    agent_result = extract_agent_result(update, running_entry.issue)
 
     {
       Map.merge(running_entry, %{
@@ -1877,11 +3316,25 @@ defmodule SymphonyElixir.Orchestrator do
         codex_last_reported_input_tokens: max(last_reported_input, token_delta.input_reported),
         codex_last_reported_output_tokens: max(last_reported_output, token_delta.output_reported),
         codex_last_reported_total_tokens: max(last_reported_total, token_delta.total_reported),
-        turn_count: turn_count_for_update(turn_count, running_entry.session_id, update)
+        turn_count: turn_count_for_update(turn_count, running_entry.session_id, update),
+        agent_result: agent_result || Map.get(running_entry, :agent_result)
       }),
       token_delta
     }
   end
+
+  defp extract_agent_result(%{payload: payload, event: :notification}, %Issue{id: issue_id})
+       when is_binary(issue_id) and is_map(payload) do
+    role = Config.settings!().coordination.role
+
+    case AgentResult.extract(payload, issue_id, [role]) do
+      {:ok, result} -> %{"status" => "valid", "result" => result}
+      {:error, :invalid_result} -> %{"status" => "invalid_result"}
+      {:error, :unstructured_result} -> nil
+    end
+  end
+
+  defp extract_agent_result(_update, _issue), do: nil
 
   defp codex_app_server_pid_for_update(_existing, %{codex_app_server_pid: pid})
        when is_binary(pid),

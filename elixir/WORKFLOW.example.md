@@ -18,6 +18,26 @@ hooks:
 agent:
   max_concurrent_agents: 2
   max_turns: 10
+coordination:
+  enabled: false
+  allow_coding_delegation: false
+  role: coding
+  accept_delegations: false
+  delegation_targets: []
+  planner_workspace: $SYMPHONY_COORDINATION_WORKSPACE
+  planner_codex_home: $SYMPHONY_COORDINATION_CODEX_HOME
+  state_root: $SYMPHONY_COORDINATION_STATE_ROOT
+  review_states:
+    - In Review
+  review_required_labels:
+    - symphony-pilot-review
+  max_decisions_per_assignment: 12
+  max_consecutive_no_progress: 2
+  max_review_cycles: 3
+  max_agent_executions: 12
+  max_tokens_per_decision: 8000
+  max_concurrent_decisions: 2
+  max_active_age_ms: 86400000
 codex:
   command: codex app-server
   approval_policy: never

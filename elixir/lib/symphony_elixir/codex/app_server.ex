@@ -240,9 +240,9 @@ defmodule SymphonyElixir.Codex.AppServer do
             :binary,
             :exit_status,
             :stderr_to_stdout,
-            args: [~c"-lc", String.to_charlist(local_launch_command(dynamic_tool_binding, mode))],
+            args: local_launch_args(dynamic_tool_binding, mode),
             cd: String.to_charlist(workspace),
-            env: tracker_secret_port_env(dynamic_tool_binding) ++ codex_home_port_env(codex_home),
+            env: local_port_env(dynamic_tool_binding, mode, codex_home),
             line: @port_line_bytes
           ]
         )
@@ -273,6 +273,39 @@ defmodule SymphonyElixir.Codex.AppServer do
     ]
     |> Enum.reject(&is_nil/1)
     |> Enum.join(" && ")
+  end
+
+  defp local_launch_args(dynamic_tool_binding, :agent),
+    do: [~c"-lc", String.to_charlist(local_launch_command(dynamic_tool_binding, :agent))]
+
+  defp local_launch_args(dynamic_tool_binding, :planner),
+    do: [~c"--noprofile", ~c"--norc", ~c"-c", String.to_charlist(local_launch_command(dynamic_tool_binding, :planner))]
+
+  defp local_port_env(dynamic_tool_binding, :agent, codex_home),
+    do: tracker_secret_port_env(dynamic_tool_binding) ++ codex_home_port_env(codex_home)
+
+  defp local_port_env(_dynamic_tool_binding, :planner, codex_home) do
+    allowed =
+      %{
+        "PATH" => System.get_env("PATH"),
+        "HOME" => codex_home,
+        "CODEX_HOME" => codex_home,
+        "CODEX_BIN" => System.get_env("CODEX_BIN"),
+        "LANG" => System.get_env("LANG"),
+        "LC_ALL" => System.get_env("LC_ALL"),
+        "TMPDIR" => System.get_env("TMPDIR")
+      }
+      |> Enum.reject(fn {_name, value} -> is_nil(value) end)
+      |> Map.new()
+
+    unset =
+      System.get_env()
+      |> Map.keys()
+      |> Enum.reject(&Map.has_key?(allowed, &1))
+      |> Enum.map(&{String.to_charlist(&1), false})
+
+    set = Enum.map(allowed, fn {name, value} -> {String.to_charlist(name), String.to_charlist(value)} end)
+    unset ++ set
   end
 
   defp remote_launch_command(workspace, dynamic_tool_binding) when is_binary(workspace) do
@@ -379,9 +412,11 @@ defmodule SymphonyElixir.Codex.AppServer do
 
   defp validate_codex_home(:planner, codex_home, workspace) when is_binary(codex_home) do
     expanded = Path.expand(codex_home)
+    operator_codex_home = System.get_env("CODEX_HOME") || Path.join(System.user_home!(), ".codex")
 
     with {:ok, canonical} <- PathSafety.canonicalize(expanded),
          true <- canonical == expanded,
+         true <- canonical != Path.expand(operator_codex_home),
          true <- not path_within?(canonical, workspace),
          {:ok, %File.Stat{type: :directory, mode: mode}} <- File.lstat(canonical),
          true <- Bitwise.band(mode, 0o077) == 0,

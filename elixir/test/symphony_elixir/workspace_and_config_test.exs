@@ -513,6 +513,15 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
         "id" => "user-1"
       },
       "labels" => %{"nodes" => [%{"name" => "Backend"}, %{"name" => " backend "}, %{"name" => " "}]},
+      "comments" => %{
+        "nodes" => [
+          %{
+            "body" => "Reviewer finding: retry can duplicate the transfer.",
+            "createdAt" => "2026-01-03T00:00:00Z",
+            "user" => %{"id" => "reviewer-1"}
+          }
+        ]
+      },
       "inverseRelations" => %{
         "nodes" => [
           %{
@@ -540,6 +549,7 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     issue = Client.normalize_issue_for_test(raw_issue, "user-1")
 
     assert issue.blocked_by == [%{id: "issue-2", identifier: "MT-2", state: "In Progress"}]
+    assert [%{"body" => "Reviewer finding: retry can duplicate the transfer.", "user_id" => "reviewer-1"}] = issue.comments
     assert issue.labels == ["backend"]
     assert issue.native_ref == nil
     assert issue.priority == 2
@@ -660,6 +670,7 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     assert query =~ "SymphonyLinearIssuesById"
     assert query =~ "projectSlugs"
     assert query =~ "slugId"
+    assert query =~ "comments(first: 20)"
 
     assert_receive {:fetch_issue_states_page, ^query,
                     %{
@@ -1387,6 +1398,144 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     assert settings.tracker.provider == %{}
   end
 
+  test "coordination config defaults disabled and resolves isolated runtime paths" do
+    assert {:ok, defaults} = Schema.parse(%{tracker: %{kind: "memory"}})
+    refute defaults.coordination.enabled
+    refute defaults.coordination.allow_coding_delegation
+    assert defaults.coordination.role == "coding"
+    refute defaults.coordination.accept_delegations
+    assert defaults.coordination.delegation_targets == []
+    assert defaults.coordination.max_decisions_per_assignment == 12
+    assert defaults.coordination.max_delegation_depth == 2
+    assert defaults.coordination.max_total_tokens_per_assignment == 0
+    assert defaults.coordination.max_tokens_per_decision == 8_000
+    assert defaults.coordination.max_concurrent_decisions == 2
+
+    workspace_var = "SYMP_COORD_WORKSPACE_#{System.unique_integer([:positive])}"
+    codex_home_var = "SYMP_COORD_HOME_#{System.unique_integer([:positive])}"
+    workspace = Path.join(System.tmp_dir!(), "coordination-planner")
+    codex_home = Path.join(System.tmp_dir!(), "coordination-codex-home")
+
+    System.put_env(workspace_var, workspace)
+    System.put_env(codex_home_var, codex_home)
+
+    on_exit(fn ->
+      System.delete_env(workspace_var)
+      System.delete_env(codex_home_var)
+    end)
+
+    assert {:ok, enabled} =
+             Schema.parse(%{
+               tracker: %{kind: "memory"},
+               coordination: %{
+                 enabled: true,
+                 allow_coding_delegation: true,
+                 role: "coding-specialist",
+                 accept_delegations: true,
+                 delegation_targets: ["coding-researcher-challenges"],
+                 planner_workspace: "$#{workspace_var}",
+                 planner_codex_home: "$#{codex_home_var}"
+               }
+             })
+
+    assert enabled.coordination.enabled
+    assert enabled.coordination.allow_coding_delegation
+    assert enabled.coordination.role == "coding-specialist"
+    assert enabled.coordination.accept_delegations
+    assert enabled.coordination.delegation_targets == ["coding-researcher-challenges"]
+    assert enabled.coordination.planner_workspace == workspace
+    assert enabled.coordination.planner_codex_home == codex_home
+    assert Path.type(enabled.coordination.state_root) == :absolute
+
+    assert {:ok, directly_configured} =
+             Schema.parse(%{
+               tracker: %{kind: "memory"},
+               coordination: %{
+                 enabled: true,
+                 planner_workspace: workspace,
+                 planner_codex_home: codex_home
+               }
+             })
+
+    assert directly_configured.coordination.enabled
+  end
+
+  test "enabled coordination rejects missing paths and invalid budgets" do
+    assert {:error, {:invalid_workflow_config, message}} =
+             Schema.parse(%{
+               tracker: %{kind: "memory"},
+               coordination: %{enabled: true}
+             })
+
+    assert message =~ "planner_workspace"
+
+    assert {:error, {:invalid_workflow_config, budget_message}} =
+             Schema.parse(%{
+               tracker: %{kind: "memory"},
+               coordination: %{
+                 enabled: false,
+                 max_decisions_per_assignment: 0
+               }
+             })
+
+    assert budget_message =~ "max_decisions_per_assignment"
+
+    assert {:error, {:invalid_workflow_config, delegation_message}} =
+             Schema.parse(%{
+               tracker: %{kind: "memory"},
+               coordination: %{max_delegation_depth: -1}
+             })
+
+    assert delegation_message =~ "max_delegation_depth"
+
+    assert {:error, {:invalid_workflow_config, token_budget_message}} =
+             Schema.parse(%{
+               tracker: %{kind: "memory"},
+               coordination: %{max_total_tokens_per_assignment: -1}
+             })
+
+    assert token_budget_message =~ "max_total_tokens_per_assignment"
+
+    assert {:ok, disabled_token_budget} =
+             Schema.parse(%{
+               tracker: %{kind: "memory"},
+               coordination: %{max_total_tokens_per_assignment: 0}
+             })
+
+    assert disabled_token_budget.coordination.max_total_tokens_per_assignment == 0
+  end
+
+  test "enabled coordination rejects planner path environment variables that do not resolve" do
+    missing_workspace = "SYMP_COORD_MISSING_WORKSPACE_#{System.unique_integer([:positive])}"
+    missing_home = "SYMP_COORD_MISSING_HOME_#{System.unique_integer([:positive])}"
+    System.delete_env(missing_workspace)
+    System.delete_env(missing_home)
+
+    assert {:error, {:invalid_workflow_config, message}} =
+             Schema.parse(%{
+               tracker: %{kind: "memory"},
+               coordination: %{
+                 enabled: true,
+                 planner_workspace: "$#{missing_workspace}",
+                 planner_codex_home: "$#{missing_home}"
+               }
+             })
+
+    assert message =~ "must resolve"
+
+    assert {:error, {:invalid_workflow_config, missing_home_message}} =
+             Schema.parse(%{
+               tracker: %{kind: "memory"},
+               coordination: %{
+                 enabled: true,
+                 planner_workspace: Path.join(System.tmp_dir!(), "resolved-planner-workspace"),
+                 planner_codex_home: "$#{missing_home}"
+               }
+             })
+
+    assert missing_home_message =~ "must resolve"
+  end
+
   test "config no longer resolves legacy env: references" do
     workspace_env_var = "SYMP_WORKSPACE_ROOT_#{System.unique_integer([:positive])}"
     api_key_env_var = "SYMP_LINEAR_API_KEY_#{System.unique_integer([:positive])}"
@@ -1675,6 +1824,53 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     after
       File.rm_rf(test_root)
     end
+  end
+
+  test "runtime sandbox policy binds the current workspace sentinel to this issue only" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-current-workspace-#{System.unique_integer([:positive])}"
+      )
+
+    workspace = Path.join(test_root, "issues/PRO-100")
+    File.mkdir_p!(workspace)
+    on_exit(fn -> File.rm_rf(test_root) end)
+
+    settings = %Schema{
+      codex: %Codex{
+        turn_sandbox_policy: %{
+          "type" => "workspaceWrite",
+          "writableRoots" => ["$SYMPHONY_CURRENT_WORKSPACE"],
+          "networkAccess" => false
+        }
+      }
+    }
+
+    assert {:ok, policy} = Schema.resolve_runtime_turn_sandbox_policy(settings, workspace)
+    assert policy["writableRoots"] == [Path.expand(workspace)]
+
+    assert {:error, {:unsafe_turn_sandbox_policy, :missing_current_workspace}} =
+             Schema.resolve_runtime_turn_sandbox_policy(settings)
+
+    invalid_workspace = Path.join(test_root, String.duplicate("a", 300))
+
+    assert {:error, {:unsafe_turn_sandbox_policy, {:path_canonicalize_failed, _, :enametoolong}}} =
+             Schema.resolve_runtime_turn_sandbox_policy(settings, invalid_workspace)
+
+    invalid_settings = %{
+      settings
+      | codex: %{
+          settings.codex
+          | turn_sandbox_policy: %{
+              "type" => "workspaceWrite",
+              "writableRoots" => ["$SYMPHONY_CURRENT_WORKSPACE/../shared"]
+            }
+        }
+    }
+
+    assert {:error, {:unsafe_turn_sandbox_policy, :invalid_current_workspace_token}} =
+             Schema.resolve_runtime_turn_sandbox_policy(invalid_settings, workspace)
   end
 
   test "path safety returns errors for invalid path segments" do

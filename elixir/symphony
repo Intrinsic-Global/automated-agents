@@ -24,6 +24,7 @@ CODE_ROOT="${CODE_ROOT:-$HOME/Code}"
 WORKTREE="${SYMPHONY_ELIXIR_ROOT:-$SCRIPT_DIR}"
 CODE="${CODE_ROOT}"
 SYMPHONY_WORKSPACES_ROOT="${SYMPHONY_WORKSPACES_ROOT:-$CODE/.symphony-workspaces}"
+
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
 # Build the sandbox command from paths that exist on the host.  In particular,
@@ -104,15 +105,6 @@ bind_rw "$HOME/.cache/mise"
 bind_rw /opt/pnpm-store
 bind_rw /opt/pnpm-cache
 args+=(--dir "$CODE")
-bind_rw "$CODE"
-# Optional existing review workspaces can be protected with a colon-separated
-# list in the ignored local environment file.
-if [[ -n "${SYMPHONY_READONLY_WORKSPACES:-}" ]]; then
-    IFS=: read -r -a review_workspaces <<< "$SYMPHONY_READONLY_WORKSPACES"
-    for review_workspace in "${review_workspaces[@]}"; do
-    bind_ro "$review_workspace"
-    done
-fi
 bind_ro /tmp/.X11-unix
 
 args+=(
@@ -227,6 +219,11 @@ run_role() {
         --workspace-root "$workspace_root" \
         --worktree "$WORKTREE"
 
+    mkdir -p "$SYMPHONY_WORKSPACES_ROOT" \
+        "${SYMPHONY_LOGS_ROOT:-$CODE/.symphony-logs}" \
+        "${SYMPHONY_INTEGRATION_REVIEW_DIR:-$CODE/.symphony-integration-reviews}" \
+        "${SYMPHONY_STATE_DIR:-$SYMPHONY_WORKSPACES_ROOT/.symphony-state}"
+
     lane_lock_dir="$RUNTIME_DIR/symphony-lane-locks"
     mkdir -p "$lane_lock_dir"
     lane_lock_key=$(basename "$workspace_root")
@@ -271,6 +268,28 @@ run_role() {
         --setenv GTK_THEME "${GTK_THEME:-}"
         --chdir "$WORKTREE"
     )
+
+    # Mount only the Symphony worktree, issue workspaces, and source JJ stores.
+    # The operator's broader CODE_ROOT (which may contain private keys) is absent.
+    # Reviewer host hooks receive exact JJ store mounts; Codex turns receive
+    # a separate issue-only writable root from workflow policy.
+    local mount_plan
+    if ! mount_plan=$(SYMPHONY_JJ_SOURCE_REPO="$source_repo" \
+        python3 "$WORKTREE/scripts/symphony_mount_plan.py" "$selected_role"); then
+        echo "Could not construct a restricted mount plan for $selected_role" >&2
+        return 1
+    fi
+    local mount_kind mount_path
+    while IFS=$'\t' read -r mount_kind mount_path; do
+        [[ -n "$mount_kind" && -n "$mount_path" ]] || continue
+        case "$mount_kind" in
+            dir) process_args+=(--dir "$mount_path") ;;
+            ro) process_args+=(--ro-bind "$mount_path" "$mount_path") ;;
+            rw) process_args+=(--bind "$mount_path" "$mount_path") ;;
+            *) echo "Invalid mount-plan entry: $mount_kind" >&2; return 1 ;;
+        esac
+    done <<< "$mount_plan"
+    process_args+=(--unsetenv SSH_AUTH_SOCK --unsetenv SSH_AGENT_PID --unsetenv GPG_AGENT_INFO)
 
     exec bwrap "${process_args[@]}" \
         mise exec -- ./bin/symphony \

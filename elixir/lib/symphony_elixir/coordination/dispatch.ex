@@ -16,7 +16,14 @@ defmodule SymphonyElixir.Coordination.Dispatch do
              is_map(context_result) and is_list(opts) do
     with {:ok, authorized} <- Policy.authorize(decision, context_result, refreshed_issue, opts),
          true <- authorized["assignment_id"] == assignment_id do
-      Store.prepare_action(root, assignment_id, request_id, authorized)
+      Store.prepare_action(
+        root,
+        assignment_id,
+        request_id,
+        authorized,
+        Keyword.get(opts, :planner_metadata),
+        context_result
+      )
     else
       false -> {:error, :assignment_mismatch}
       {:error, reason} -> {:error, reason}

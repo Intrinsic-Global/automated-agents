@@ -5,7 +5,7 @@ action=${1:-}
 workspace=${2:-}
 issue=$(basename "${workspace:-}")
 source_repo=${SYMPHONY_JJ_SOURCE_REPO:-}
-workspace_root=${SYMPHONY_JJ_WORKSPACE_ROOT:-}
+workspace_root=${SYMPHONY_JJ_WORKSPACE_ROOT:-${SYMPHONY_WORKSPACE_ROOT:-}}
 source_revision=${SYMPHONY_JJ_SOURCE_REVISION:-@-}
 eligibility_script=${SYMPHONY_ELIGIBILITY_SCRIPT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/symphony_eligibility.py}
 
@@ -62,24 +62,20 @@ if [[ -e "$workspace" || -L "$workspace" ]]; then
     [[ ! -L "$workspace/.jj" && ! -L "$workspace/.jj/repo" ]] || fail 'workspace JJ metadata must not be symlinked'
     jj --ignore-working-copy -R "$workspace" root >/dev/null 2>&1 || fail "existing workspace has unusable JJ data: $workspace"
     [[ -f "$workspace/src/prf_dev/integration.py" ]] || fail "existing workspace is not based on prf-dev: $workspace"
-    [[ -f "$workspace/.jj/repo" ]] || fail "existing workspace is not linked to the source JJ repository: $workspace"
-    if [[ -d "$source_repo/.jj/repo" ]]; then
-      source_store=$(cd "$source_repo/.jj/repo" && pwd -P) || fail 'source JJ repository path is invalid'
-    elif [[ -f "$source_repo/.jj/repo" ]]; then
-      source_store=$(cd "$source_repo/.jj" && cd "$(dirname "$(cat "$source_repo/.jj/repo")")" && pwd -P) || fail 'source JJ repository pointer is invalid'
-    else
-      fail 'source JJ repository metadata is missing'
+    [[ -d "$workspace/.jj/repo" ]] || fail "existing workspace uses the shared prf-dev JJ store; preserve it and create a fresh isolated workspace: $workspace"
+    remote_list=$(jj --ignore-working-copy -R "$workspace" git remote list)
+    [[ -z "$remote_list" ]] || fail "isolated workspace has unexpected JJ remotes: $remote_list"
+    jj --ignore-working-copy -R "$workspace" log -r symphony-base --no-graph -T commit_id >/dev/null || fail 'isolated workspace is missing its pinned base bookmark'
+    jj --ignore-working-copy -R "$workspace" log -r "symphony/$issue" --no-graph -T commit_id >/dev/null || fail 'isolated workspace is missing its issue bookmark'
+    existing_base=$(jj --ignore-working-copy -R "$workspace" log -r symphony-base --no-graph -T commit_id)
+    local_bookmarks=$(jj --ignore-working-copy -R "$workspace" bookmark list --all)
+    if printf '%s\n' "$local_bookmarks" | rg -q '^(main|integration|agent-c-staging|symphony-staging|origin/|.*@origin:)'; then
+      fail "isolated workspace exposes a protected or remote bookmark: $local_bookmarks"
     fi
-    if [[ -d "$workspace/.jj/repo" ]]; then
-      workspace_store=$(cd "$workspace/.jj/repo" && pwd -P) || fail 'workspace JJ repository path is invalid'
-    elif [[ -f "$workspace/.jj/repo" ]]; then
-      [[ "$(cat "$workspace/.jj/repo")" != repo-local ]] || fail 'workspace uses an independent JJ repository'
-      workspace_store=$(cd "$workspace/.jj" && cd "$(cat "$workspace/.jj/repo")" && pwd -P) || fail 'workspace JJ repository pointer is invalid'
-    else
-      fail 'workspace JJ repository metadata is missing'
-    fi
-    [[ "$source_store" == "$workspace_store" ]] || fail "workspace belongs to a different JJ repository: $workspace"
-    existing_base=$(jj --ignore-working-copy -R "$workspace" log -r '@-' --no-graph -T commit_id)
+    state_file="${SYMPHONY_STATE_DIR:-$SYMPHONY_WORKSPACES_ROOT/.symphony-state}/issues/$issue.json"
+    [[ -f "$state_file" ]] || fail "existing workspace has no provenance record; preserve it and reconcile explicitly: $workspace"
+    recorded_base=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("staging_base") or "")' "$state_file") || fail "workspace provenance is unreadable: $state_file"
+    [[ "$recorded_base" == "$existing_base" ]] || fail "workspace pinned base changed: recorded=$recorded_base actual=$existing_base"
     record_workspace_base "$existing_base"
     eligibility_check resume
     exit 0
@@ -91,9 +87,24 @@ fi
 eligibility_check dispatch
 base=$(jj --ignore-working-copy -R "$source_repo" log --no-graph -r "$source_revision" -T commit_id) || fail "could not resolve prf-dev base revision $source_revision"
 [[ "$base" =~ ^[0-9a-f]{40}$ ]] || fail "invalid prf-dev base commit: $base"
-workspace_name="symphony-prf-dev-$issue"
-jj -R "$source_repo" workspace add "$workspace" --name "$workspace_name" --revision "$base" --quiet
+source_git=$(jj --ignore-working-copy -R "$source_repo" git root) || fail 'cannot locate source prf-dev Git object store'
+seed_root="$workspace_root/.symphony-seeds"
+mkdir -p "$seed_root"
+seed_repo="$seed_root/$issue.git"
+[[ ! -e "$seed_repo" && ! -L "$seed_repo" ]] || fail "isolated seed already exists; preserve it and reconcile explicitly: $seed_repo"
+git init --bare -q "$seed_repo"
+git -C "$seed_repo" fetch --no-tags "$source_git" "$base:refs/heads/symphony-base" >/dev/null
+jj git clone --no-colocate --branch symphony-base "$seed_repo" "$workspace" >/dev/null
+jj -R "$workspace" bookmark create symphony-base --revision 'symphony-base@origin' >/dev/null
+jj -R "$workspace" git remote remove origin >/dev/null
+jj -R "$workspace" bookmark create "symphony/$issue" --revision symphony-base >/dev/null
 [[ -f "$workspace/src/prf_dev/integration.py" ]] || fail "created workspace is missing the Python JJ integration guard: $workspace"
+[[ -d "$workspace/.jj/repo" ]] || fail "created workspace is not using an isolated JJ store: $workspace"
+[[ -z "$(jj --ignore-working-copy -R "$workspace" git remote list)" ]] || fail 'created isolated workspace still has a remote'
+local_bookmarks=$(jj --ignore-working-copy -R "$workspace" bookmark list --all)
+if printf '%s\n' "$local_bookmarks" | rg -q '^(main|integration|agent-c-staging|symphony-staging|origin/|.*@origin:)'; then
+  fail "created isolated workspace exposes a protected or remote bookmark: $local_bookmarks"
+fi
 record_workspace_base "$base" fresh
 eligibility_check resume
 printf 'Created local prf-dev JJ workspace %s from %s at %s\n' "$workspace" "$source_repo" "$base"

@@ -20,6 +20,7 @@ defmodule SymphonyElixir.MixProject do
           SymphonyElixir.Jira.Client,
           SymphonyElixir.Linear.Client,
           SymphonyElixir.SpecsCheck,
+          Mix.Tasks.Coordination.Reconcile,
           SymphonyElixir.Orchestrator,
           SymphonyElixir.Orchestrator.State,
           SymphonyElixir.AgentRunner,

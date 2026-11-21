@@ -75,6 +75,10 @@ defmodule SymphonyElixir.DeterministicLifecycleTest do
     root = Path.join(System.tmp_dir!(), "symphony-deterministic-#{suffix}")
     workspace_root = Path.join(root, "workspaces")
     File.mkdir_p!(root)
+    isolated_home = Path.join(root, "home")
+    previous_home = System.get_env("HOME")
+    File.mkdir_p!(isolated_home)
+    System.put_env("HOME", isolated_home)
     previous_issues = Application.get_env(:symphony_elixir, :memory_tracker_issues)
 
     issue = %Issue{
@@ -111,6 +115,7 @@ defmodule SymphonyElixir.DeterministicLifecycleTest do
 
     on_exit(fn ->
       if Process.alive?(orchestrator), do: GenServer.stop(orchestrator, :normal)
+      SymphonyElixir.TestSupport.restore_env("HOME", previous_home)
 
       if is_nil(previous_issues) do
         Application.delete_env(:symphony_elixir, :memory_tracker_issues)

@@ -10,17 +10,16 @@ if [[ -f "$env_file" ]]; then
   set +a
 fi
 
-# Symphony hook adapter for an existing local jj repository. It intentionally
-# creates only missing per-issue workspaces and never removes or resets one.
-# Read-only checks use --ignore-working-copy; workspace add cannot, because it
-# must update the newly created workspace's working copy.
+# Symphony hook adapter. Each new coding workspace gets its own JJ/Git store,
+# seeded with only the pinned source commit. Existing workspaces are never
+# converted, removed, or reset; legacy shared-store workspaces fail closed.
 # Usage: jj_workspace_adapter.sh create <workspace-path>
 
 action=${1:-}
 workspace=${2:-}
 source_repo=${SYMPHONY_JJ_SOURCE_REPO:-}
-source_revision=${SYMPHONY_JJ_SOURCE_REVISION:-@}
-workspace_root=${SYMPHONY_JJ_WORKSPACE_ROOT:-}
+source_revision=${SYMPHONY_JJ_SOURCE_REVISION:-symphony-staging}
+workspace_root=${SYMPHONY_JJ_WORKSPACE_ROOT:-${SYMPHONY_WORKSPACE_ROOT:-}}
 eligibility_script=${SYMPHONY_ELIGIBILITY_SCRIPT:-$script_dir/symphony_eligibility.py}
 
 fail() {
@@ -47,6 +46,7 @@ record_workspace_base() {
 }
 
 assert_workspace_recorded() {
+  local pinned_base=$1
   local state_file="${SYMPHONY_STATE_DIR:-$SYMPHONY_WORKSPACES_ROOT/.symphony-state}/issues/$issue.json"
   [[ -f "$state_file" ]] || fail "existing JJ workspace has no provenance record; preserve it and reconcile explicitly: $workspace"
   local recorded_workspace
@@ -55,20 +55,30 @@ assert_workspace_recorded() {
   [[ -n "$recorded_workspace" ]] || fail "existing JJ workspace is not pinned to an issue; preserve it and reconcile explicitly: $workspace"
   [[ "$recorded_workspace" == "$workspace" ]] ||
     fail "workspace provenance mismatch: recorded=$recorded_workspace actual=$workspace"
+  local recorded_base
+  recorded_base=$(python3 -c 'import json,sys; value=json.load(open(sys.argv[1], encoding="utf-8")); print(value.get("staging_base") or "")' "$state_file") ||
+    fail "existing workspace base provenance is unreadable: $state_file"
+  [[ "$recorded_base" == "$pinned_base" ]] ||
+    fail "workspace pinned base changed: recorded=$recorded_base actual=$pinned_base"
 }
 
 check_expected_source() {
   [[ -f "$workspace/deps.edn" ]] || fail "expected Clojure repository is missing deps.edn: $workspace"
 }
 
-check_shared_repo() {
-  [[ ! -L "$workspace/.jj" && ! -L "$workspace/.jj/repo" ]] ||     fail "workspace JJ metadata must not be symlinked: $workspace"
-  [[ -f "$workspace/.jj/repo" ]] || fail "workspace is not a shared JJ workspace (missing .jj/repo): $workspace"
-  [[ "$(cat "$workspace/.jj/repo")" != "repo-local" ]] ||     fail "workspace is an independent jj repo (repo-local); refusing to run an agent in it: $workspace"
-  local ws_repo src_repo
-  ws_repo=$(cd "$workspace/.jj" && cd "$(dirname "$(cat "$workspace/.jj/repo")")" 2>/dev/null && pwd -P) ||     fail "workspace repo pointer is unresolvable: $workspace"
-  src_repo=$(cd "$source_repo/.jj" && cd "$(dirname "$(cat "$source_repo/.jj/repo")")" 2>/dev/null && pwd -P) ||     fail "source repo pointer is unresolvable: $source_repo"
-  [[ "$ws_repo" == "$src_repo" ]] ||     fail "workspace points to a different JJ repo: $ws_repo (expected $src_repo)"
+check_isolated_repo() {
+  [[ ! -L "$workspace/.jj" && ! -L "$workspace/.jj/repo" ]] || fail "workspace JJ metadata must not be symlinked: $workspace"
+  [[ -d "$workspace/.jj/repo" ]] ||
+    fail "workspace uses a legacy shared JJ store; preserve it and create a fresh isolated workspace: $workspace"
+  local remotes bookmarks
+  remotes=$(jj --ignore-working-copy -R "$workspace" git remote list) || fail "cannot inspect workspace JJ remotes"
+  [[ -z "$remotes" ]] || fail "isolated workspace has unexpected JJ remotes: $remotes"
+  bookmarks=$(jj --ignore-working-copy -R "$workspace" bookmark list --all)
+  if printf '%s\n' "$bookmarks" | rg -q '^(main|integration|symphony-staging|origin/|.*@origin:)'; then
+    fail "isolated workspace exposes a protected or remote bookmark: $bookmarks"
+  fi
+  jj --ignore-working-copy -R "$workspace" log -r "symphony/$issue" --no-graph -T commit_id >/dev/null 2>&1 ||
+    fail "isolated workspace is missing its issue bookmark symphony/$issue"
 }
 
 [[ "$action" == create ]] || fail "expected action 'create'"
@@ -84,6 +94,7 @@ mkdir -p "$parent"
 parent=$(cd "$parent" && pwd -P)
 workspace="$parent/$(basename "$workspace")"
 issue=$(basename "$workspace")
+[[ "$issue" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail "invalid issue workspace name: $issue"
 cd "$parent"
 
 case "$workspace/" in
@@ -102,9 +113,9 @@ if [[ -e "$workspace" || -L "$workspace" ]]; then
   if [[ -e "$workspace/.jj" ]]; then
     jj --ignore-working-copy -R "$workspace" root >/dev/null 2>&1 || fail "existing .jj data is not a usable jj workspace: $workspace"
     check_expected_source
-    check_shared_repo
-    assert_workspace_recorded
-    existing_base=$(jj --ignore-working-copy -R "$workspace" log -r '@-' --no-graph -T commit_id)
+    check_isolated_repo
+    existing_base=$(jj --ignore-working-copy -R "$workspace" log -r 'symphony-base' --no-graph -T commit_id)
+    assert_workspace_recorded "$existing_base"
     record_workspace_base "$existing_base"
     eligibility_check resume
     exit 0
@@ -116,10 +127,19 @@ fi
 eligibility_check dispatch
 staging_base=$(jj --ignore-working-copy -R "$source_repo" log -r "$source_revision" --no-graph -T commit_id)
 [[ "$staging_base" =~ ^[0-9a-f]{40}$ ]] || fail "could not resolve a pinned staging base from $source_revision"
-workspace_name="symphony-$(basename "$workspace_root")-$(basename "$workspace")"
-jj -R "$source_repo" workspace add "$workspace" --name "$workspace_name" --revision "$staging_base" --quiet
+source_git=$(jj --ignore-working-copy -R "$source_repo" git root) || fail "cannot locate source Git object store"
+seed_root="$workspace_root/.symphony-seeds"
+mkdir -p "$seed_root"
+seed_repo="$seed_root/$issue.git"
+[[ ! -e "$seed_repo" && ! -L "$seed_repo" ]] || fail "isolated seed already exists; preserve it and reconcile explicitly: $seed_repo"
+git init --bare -q "$seed_repo"
+git -C "$seed_repo" fetch --no-tags "$source_git" "$staging_base:refs/heads/symphony-base" >/dev/null
+jj git clone --no-colocate --branch symphony-base "$seed_repo" "$workspace" >/dev/null
+jj -R "$workspace" bookmark create symphony-base --revision 'symphony-base@origin' >/dev/null
+jj -R "$workspace" git remote remove origin >/dev/null
+jj -R "$workspace" bookmark create "symphony/$issue" --revision symphony-base >/dev/null
 check_expected_source
-check_shared_repo
+check_isolated_repo
 record_workspace_base "$staging_base" --fresh
 
 printf 'Created local jj workspace %s from %s\n' "$workspace" "$source_repo"

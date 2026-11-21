@@ -28,9 +28,22 @@ defmodule SymphonyElixir.Coordination.Context do
     "execution",
     "evidence"
   ]
-  @linear_fields ["id", "identifier", "title", "description", "state", "labels", "blocked_by", "updated_at"]
+  @linear_fields [
+    "id",
+    "identifier",
+    "title",
+    "description",
+    "state",
+    "labels",
+    "blocked_by",
+    "comments",
+    "updated_at"
+  ]
   @blocker_fields ["id", "identifier", "state"]
-  @execution_fields ["execution_id", "agent_role", "status", "outcome", "summary"]
+  @comment_fields ["body", "created_at", "user_id"]
+  @execution_fields ["execution_id", "agent_role", "status", "outcome", "summary", "findings", "requests"]
+  @finding_fields ["id", "severity", "summary", "evidence_refs"]
+  @request_fields ["type", "scope"]
   @evidence_fields ["ref", "kind", "status", "summary", "digest"]
 
   @type result :: %{required(String.t()) => term()}
@@ -121,6 +134,7 @@ defmodule SymphonyElixir.Coordination.Context do
          {:ok, state} <- required_text(issue.state, 128),
          {:ok, labels} <- text_list(issue.labels, 100, 128),
          {:ok, blocked_by} <- normalize_blockers(issue.blocked_by),
+         {:ok, comments} <- normalize_comments(issue.comments),
          {:ok, updated_at} <- timestamp(issue.updated_at) do
       {:ok,
        %{
@@ -131,6 +145,7 @@ defmodule SymphonyElixir.Coordination.Context do
          "state" => state,
          "labels" => Enum.sort(labels),
          "blocked_by" => blocked_by,
+         "comments" => comments,
          "updated_at" => updated_at
        }}
     else
@@ -168,28 +183,113 @@ defmodule SymphonyElixir.Coordination.Context do
 
   defp normalize_blockers(_), do: {:error, :invalid_context}
 
-  defp normalize_execution(execution) do
-    allowed = ["execution_id", "agent_role", "status", "outcome", "summary"]
+  defp normalize_comments(comments) when is_list(comments) and length(comments) <= 20 do
+    comments
+    |> Enum.reduce_while({:ok, []}, fn comment, {:ok, acc} ->
+      body = comment_value(comment, :body)
+      created_at = comment_value(comment, :created_at)
+      user_id = comment_value(comment, :user_id)
 
-    with true <- keys_within?(execution, allowed),
+      with {:ok, body} <- required_text(body, 2_048),
+           {:ok, created_at} <- optional_timestamp(created_at),
+           {:ok, user_id} <- optional_text(user_id, 256) do
+        value = %{"body" => body, "created_at" => created_at, "user_id" => user_id}
+        {:cont, {:ok, [value | acc]}}
+      else
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+    |> case do
+      {:ok, normalized} ->
+        comments =
+          normalized
+          |> Enum.reverse()
+          |> Enum.sort_by(&(&1["created_at"] || ""), :desc)
+          |> Enum.take(8)
+
+        {:ok, comments}
+
+      error ->
+        error
+    end
+  end
+
+  defp normalize_comments(_), do: {:error, :invalid_context}
+
+  defp comment_value(comment, key) when is_map(comment),
+    do: Map.get(comment, key) || Map.get(comment, Atom.to_string(key))
+
+  defp comment_value(_comment, _key), do: nil
+
+  defp normalize_execution(execution) do
+    with true <- keys_within?(execution, @execution_fields),
          {:ok, execution_id} <- optional_text(execution["execution_id"], 128),
          {:ok, agent_role} <- optional_text(execution["agent_role"], 128),
          {:ok, status} <- optional_text(execution["status"], 128),
          {:ok, outcome} <- optional_text(execution["outcome"], 128),
-         {:ok, summary} <- optional_text(execution["summary"], 2_048) do
+         {:ok, summary} <- optional_text(execution["summary"], 2_048),
+         {:ok, findings} <- normalize_findings(Map.get(execution, "findings", [])),
+         {:ok, requests} <- normalize_requests(Map.get(execution, "requests", [])) do
       {:ok,
        %{
          "execution_id" => execution_id,
          "agent_role" => agent_role,
          "status" => status,
          "outcome" => outcome,
-         "summary" => summary
+         "summary" => summary,
+         "findings" => findings,
+         "requests" => requests
        }}
     else
       false -> {:error, :invalid_context}
       {:error, reason} -> {:error, reason}
     end
   end
+
+  defp normalize_findings(findings) when is_list(findings) and length(findings) <= 50 do
+    Enum.reduce_while(findings, {:ok, []}, fn finding, {:ok, acc} ->
+      with true <- is_map(finding) and exact_fields?(finding, @finding_fields),
+           {:ok, id} <- required_text(finding["id"], 128),
+           true <- finding["severity"] in ["low", "medium", "high", "critical"],
+           {:ok, summary} <- required_text(finding["summary"], 2_048),
+           {:ok, refs} <- text_list(finding["evidence_refs"], 30, 256) do
+        normalized = %{
+          "id" => id,
+          "severity" => finding["severity"],
+          "summary" => summary,
+          "evidence_refs" => refs
+        }
+
+        {:cont, {:ok, [normalized | acc]}}
+      else
+        _ -> {:halt, {:error, :invalid_context}}
+      end
+    end)
+    |> case do
+      {:ok, normalized} -> {:ok, Enum.reverse(normalized)}
+      error -> error
+    end
+  end
+
+  defp normalize_findings(_), do: {:error, :invalid_context}
+
+  defp normalize_requests(requests) when is_list(requests) and length(requests) <= 20 do
+    Enum.reduce_while(requests, {:ok, []}, fn request, {:ok, acc} ->
+      with true <- is_map(request) and exact_fields?(request, @request_fields),
+           true <- request["type"] in ["independent_review", "specialist_investigation", "clarification", "evidence_request"],
+           {:ok, scope} <- required_text(request["scope"], 512) do
+        {:cont, {:ok, [%{"type" => request["type"], "scope" => scope} | acc]}}
+      else
+        _ -> {:halt, {:error, :invalid_context}}
+      end
+    end)
+    |> case do
+      {:ok, normalized} -> {:ok, Enum.reverse(normalized)}
+      error -> error
+    end
+  end
+
+  defp normalize_requests(_), do: {:error, :invalid_context}
 
   defp normalize_evidence(evidence) when length(evidence) <= @max_evidence do
     evidence
@@ -278,10 +378,10 @@ defmodule SymphonyElixir.Coordination.Context do
   defp optional_text(nil, _max_bytes), do: {:ok, nil}
 
   defp optional_text(value, max_bytes) when is_binary(value) do
-    if String.valid?(value) and byte_size(value) <= max_bytes do
-      {:ok, value}
-    else
-      {:error, :context_too_large}
+    cond do
+      not String.valid?(value) -> {:error, :invalid_context}
+      byte_size(value) > max_bytes -> {:error, :context_too_large}
+      true -> {:ok, value}
     end
   end
 
@@ -290,6 +390,15 @@ defmodule SymphonyElixir.Coordination.Context do
   defp timestamp(nil), do: {:ok, nil}
   defp timestamp(%DateTime{} = value), do: {:ok, DateTime.to_iso8601(value)}
   defp timestamp(_), do: {:error, :invalid_context}
+
+  defp optional_timestamp(nil), do: {:ok, nil}
+  defp optional_timestamp(%DateTime{} = value), do: {:ok, DateTime.to_iso8601(value)}
+
+  defp optional_timestamp(value) when is_binary(value) do
+    if String.trim(value) == "", do: {:error, :invalid_context}, else: optional_text(value, 128)
+  end
+
+  defp optional_timestamp(_), do: {:error, :invalid_context}
 
   defp blocker_value(blocker, key) when is_map(blocker), do: Map.get(blocker, key) || Map.get(blocker, Atom.to_string(key))
   defp blocker_value(_, _), do: nil
@@ -323,7 +432,8 @@ defmodule SymphonyElixir.Coordination.Context do
 
   defp valid_linear_shape?(linear) when is_map(linear) do
     exact_fields?(linear, @linear_fields) and valid_linear_text?(linear) and
-      valid_unique_text_list?(linear["labels"], 100, 128) and valid_blockers?(linear["blocked_by"])
+      valid_unique_text_list?(linear["labels"], 100, 128) and valid_blockers?(linear["blocked_by"]) and
+      valid_comments?(linear["comments"])
   end
 
   defp valid_linear_shape?(_), do: false
@@ -340,10 +450,31 @@ defmodule SymphonyElixir.Coordination.Context do
       valid_text_or_nil?(execution["agent_role"], 128) and
       valid_text_or_nil?(execution["status"], 128) and
       valid_text_or_nil?(execution["outcome"], 128) and
-      valid_text_or_nil?(execution["summary"], 2_048)
+      valid_text_or_nil?(execution["summary"], 2_048) and
+      valid_findings?(execution["findings"]) and valid_requests?(execution["requests"])
   end
 
   defp valid_execution_shape?(_), do: false
+
+  defp valid_findings?(findings) when is_list(findings) and length(findings) <= 50 do
+    Enum.all?(findings, fn finding ->
+      is_map(finding) and exact_fields?(finding, @finding_fields) and
+        valid_text?(finding["id"], 128) and finding["severity"] in ["low", "medium", "high", "critical"] and
+        valid_text?(finding["summary"], 2_048) and valid_unique_text_list?(finding["evidence_refs"], 30, 256)
+    end)
+  end
+
+  defp valid_findings?(_), do: false
+
+  defp valid_requests?(requests) when is_list(requests) and length(requests) <= 20 do
+    Enum.all?(requests, fn request ->
+      is_map(request) and exact_fields?(request, @request_fields) and
+        request["type"] in ["independent_review", "specialist_investigation", "clarification", "evidence_request"] and
+        valid_text?(request["scope"], 512)
+    end)
+  end
+
+  defp valid_requests?(_), do: false
 
   defp valid_blockers?(blockers) when is_list(blockers) and length(blockers) <= 100 do
     Enum.all?(blockers, fn blocker ->
@@ -354,6 +485,16 @@ defmodule SymphonyElixir.Coordination.Context do
   end
 
   defp valid_blockers?(_), do: false
+
+  defp valid_comments?(comments) when is_list(comments) and length(comments) <= 8 do
+    Enum.all?(comments, fn comment ->
+      is_map(comment) and exact_fields?(comment, @comment_fields) and
+        valid_text?(comment["body"], 2_048) and valid_text_or_nil?(comment["created_at"], 128) and
+        valid_text_or_nil?(comment["user_id"], 256)
+    end)
+  end
+
+  defp valid_comments?(_), do: false
 
   defp valid_evidence?(evidence) when is_list(evidence) and length(evidence) <= @max_evidence do
     Enum.all?(evidence, fn record ->

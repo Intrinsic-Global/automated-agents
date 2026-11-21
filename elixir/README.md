@@ -11,11 +11,59 @@ Symphony polls a configured issue tracker, creates an isolated workspace for eac
 Codex in app-server mode with a project workflow prompt. It can expose a Phoenix dashboard and JSON
 API when enabled in configuration.
 
-The coordination foundation includes bounded context and result contracts, a tool-restricted Codex
-planner, a coordinator pipeline that refreshes Linear before authorization, host-side
-issue/role/action revalidation, and durable idempotent action intents. This pipeline is not yet
-connected to the orchestrator's autonomous continuation loop; stored intents do not launch workers
-or change issue, review, staging, integration, or publication state.
+When enabled, coordination evaluates normal coding-worker completions and eligible worker failures.
+It refreshes Linear before planning and again before authorization, includes bounded recent comments
+and validated worker findings/requests as untrusted task data, independently verifies a claimed clean
+candidate when present, and records an idempotent action.
+The durable store allows at most one unresolved coordination action per assignment, including across
+separate orchestrator processes.
+Before planning, it durably stores the bounded context under a per-execution identity. Authorized
+actions retain the same context snapshot; planner failures keep their context available for
+recovery and audit. Contexts and action records stay in the private coordination state root and are
+validated against their digests when read.
+Failed runs can only continue through the existing bounded failure-retry path or block; they cannot
+request review without a verified candidate. A normal `continue` uses the existing bounded coding
+continuation; `request_review` only acknowledges an already routed Linear review handoff with the
+configured state and labels. The independent reviewer remains its own Linear-polled lane.
+After the handoff is durably recorded, the coding lane releases its in-memory issue claim so a
+reviewer-requested return to an active state can be dispatched for rework. The coding prompt carries
+up to eight recent Linear comments, capped at 2,048 characters each and explicitly marked untrusted,
+so reviewer findings reach a rework turn without requiring the model to fetch comments itself.
+The coordinator cannot dispatch reviewer work directly or accept review, staging, integration, or
+publication. Its `complete` proposal is enabled only after host eligibility verifies the exact
+candidate's recorded independent review and a non-legacy staging receipt against the current
+staging history and validated tree. Completion is recorded locally in the durable coordination
+store; it does not change Linear state or any bookmark, and the terminal action suppresses repeat
+dispatch after restart. Workflow configuration accepts a `coordination` section that is disabled by default.
+Enabling it requires an empty planner workspace and private planner Codex home, configured through
+host environment variables. Planner app-server launches disable shell, unified-exec, apps, browser,
+and MCP tools; the planner process receives a minimal environment rather than inheriting Symphony's
+host credentials.
+
+The coordinator enforces decision, coding-execution, delegation-depth, repeated-no-progress,
+review-cycle and coordination-cycle age limits from durable assignment history. Age is measured from the first
+durable coding result. Delegation and reconciliation remain disabled unless an explicit target is
+configured. `delegation_targets` is an explicit host-configured list of recipient lane roles. A
+recipient workflow opts in with its own `role` and
+  `accept_delegations: true`, and claims only queued messages whose assignment and pending durable
+action match. Each lane must share the same coordination `state_root`; the recipient's own workflow
+and eligibility rules still gate execution. A specialist result is persisted and returned to the
+originating coordinator, which plans the next step from the validated report; candidate-less reports
+cannot request review. Cross-agent `reconcile` uses the same durable report route and consumes the
+same delegation-depth and token budgets. `allow_coding_delegation` remains a compatibility switch
+for same-role coding handoffs. Only lanes that own coordination decisions need a planner workspace and private Codex
+home. `max_total_tokens_per_assignment` can cap cumulative worker usage after host token
+telemetry is qualified; its default of `0` disables this cap, and enabling it fails closed when any
+prior execution lacks a reported token total.
+
+Before any worker dispatch, Symphony checks for an unresolved durable coordination action. A
+matching recorded continuation may proceed; an action left behind without its in-memory continuation
+identity is marked uncertain and the issue workspace is quarantined for reconciliation. This avoids
+blindly replaying work after a host restart.
+
+For a restricted single-issue trial, follow the [LLM coordination pilot runbook](docs/coordination-pilot-runbook.md).
+It requires host-side confirmation of the actual sandbox and credential boundaries and does not
+authorize staging or integration.
 
 ## Prerequisites
 

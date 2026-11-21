@@ -250,6 +250,94 @@ class EligibilityTest(unittest.TestCase):
         self.assertEqual(result['status'], 'blocked', result)
         self.assertTrue(any('review_invalid' in x for x in result['reasons']), result)
 
+    def prepare_reviewed_candidate(self):
+        self.record_workspace()
+        candidate = self.base
+        elig.record_candidate(
+            'PRO-999', candidate, self.base,
+            explicit_config=str(self.config), explicit_state_dir=str(self.state_dir),
+        )
+        self.publish_candidate(candidate)
+        decision_dir = self.reviewer / 'PRO-999'
+        decision_dir.mkdir()
+        decision = decision_dir / 'review-decision.json'
+        decision.write_text(json.dumps({
+            'schema': 'symphony-pilot-review-decision.v1',
+            'issue': 'PRO-999',
+            'verdict': 'approved',
+            'candidate_sha': candidate,
+            'base_sha': self.base,
+            'reviewed_tests': ['test -f base.txt'],
+            'finding': 'independent review passed',
+        }))
+        elig.record_review(
+            'PRO-999', str(decision),
+            explicit_config=str(self.config), explicit_state_dir=str(self.state_dir),
+        )
+        return candidate
+
+    def test_complete_requires_a_real_staging_receipt_and_passes_for_exact_evidence(self):
+        candidate = self.prepare_reviewed_candidate()
+        tree = run(['git', '-C', str(self.repo), 'rev-parse', f'{candidate}^{{tree}}'])
+        receipt = {
+            'schema': 'symphony-staging-receipt.v1',
+            'issue': 'PRO-999',
+            'repo': 'test',
+            'staging_bookmark': 'staging',
+            'candidate_sha': candidate,
+            'base_sha': self.base,
+            'new_staging_sha': self.base,
+            'integration_mode': 'batch-merge',
+            'validated_tree': tree,
+            'tests': ['true'],
+            'reviewed_tests': ['test -f base.txt'],
+            'audit': {'required': False, 'verdict': 'not-run'},
+        }
+        elig.record_staging(
+            'PRO-999', receipt,
+            explicit_config=str(self.config), explicit_state_dir=str(self.state_dir),
+        )
+
+        result = self.check('complete')
+        self.assertEqual(result['status'], 'eligible', result)
+        self.assertEqual(result['staging_receipt']['candidate'], candidate)
+        self.assertEqual(result['staging_receipt']['inclusion'], self.base)
+
+    def test_complete_rejects_missing_legacy_and_tree_mismatched_receipts(self):
+        candidate = self.prepare_reviewed_candidate()
+        missing = self.check('complete')
+        self.assertEqual(missing['status'], 'blocked', missing)
+        self.assertTrue(any('completion_evidence_invalid' in reason for reason in missing['reasons']))
+
+        legacy = {
+            'schema': 'symphony-staging-receipt.v1',
+            'issue': 'PRO-999', 'repo': 'test', 'staging_bookmark': 'staging',
+            'candidate_sha': candidate, 'base_sha': self.base,
+            'new_staging_sha': self.base, 'integration_mode': 'legacy-reconstructed',
+            'legacy_reconstructed': True, 'validated_tree': None,
+            'tests': [], 'reviewed_tests': [], 'audit': {'required': False},
+        }
+        elig.record_staging(
+            'PRO-999', legacy,
+            explicit_config=str(self.config), explicit_state_dir=str(self.state_dir),
+        )
+        legacy_result = self.check('complete')
+        self.assertEqual(legacy_result['status'], 'blocked', legacy_result)
+        self.assertTrue(any('staging_receipt_is_legacy' in reason for reason in legacy_result['reasons']))
+
+        invalid = dict(legacy)
+        invalid.update({
+            'integration_mode': 'batch-merge', 'legacy_reconstructed': False,
+            'validated_tree': '0' * 40, 'tests': ['true'], 'reviewed_tests': ['true'],
+        })
+        elig.record_staging(
+            'PRO-999', invalid,
+            explicit_config=str(self.config), explicit_state_dir=str(self.state_dir),
+        )
+        tree_result = self.check('complete')
+        self.assertEqual(tree_result['status'], 'blocked', tree_result)
+        self.assertTrue(any('staging_receipt_tree_mismatch' in reason for reason in tree_result['reasons']), tree_result)
+
     def test_review_without_a_pinned_candidate_is_blocked(self):
         self.record_workspace()
         result = self.check('review', self.issue([], 'In Review'))

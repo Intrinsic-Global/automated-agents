@@ -71,7 +71,11 @@ codex:
   thread_sandbox: workspace-write
   turn_sandbox_policy:
     type: workspaceWrite
-    networkAccess: true
+    writableRoots:
+      - $SYMPHONY_CURRENT_WORKSPACE
+    readOnlyAccess:
+      type: fullAccess
+    networkAccess: false
 ---
 
 # Independent reviewer lane — {{ issue.identifier }}

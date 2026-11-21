@@ -35,9 +35,7 @@ codex:
   turn_sandbox_policy:
     type: workspaceWrite
     writableRoots:
-      - $SYMPHONY_WORKSPACE_ROOT
-      - $SEW_SIMULATION_JJ_ROOT
-      - $SEW_SIMULATION_GIT_ROOT
+      - $SYMPHONY_CURRENT_WORKSPACE
     readOnlyAccess:
       type: fullAccess
     networkAccess: false

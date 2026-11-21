@@ -56,6 +56,11 @@ codex:
   thread_sandbox: workspace-write
   turn_sandbox_policy:
     type: workspaceWrite
+    writableRoots:
+      - $SYMPHONY_CURRENT_WORKSPACE
+    readOnlyAccess:
+      type: fullAccess
+    networkAccess: false
 ---
 
 # PRF integration reviewer — {{ issue.identifier }}

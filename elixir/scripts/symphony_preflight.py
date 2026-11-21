@@ -152,6 +152,18 @@ def validate_config(role, config, expected_workspace_root=None):
         fail('Linear API key is missing from workflow configuration and environment')
 
     codex = config.get('codex') or {}
+    if not isinstance(codex, dict):
+        fail('codex must be a mapping')
+    if codex.get('thread_sandbox') != 'workspace-write':
+        fail('thread_sandbox must be workspace-write for isolated agent lanes')
+    sandbox_policy = codex.get('turn_sandbox_policy')
+    if not isinstance(sandbox_policy, dict) or sandbox_policy.get('type') != 'workspaceWrite':
+        fail('turn_sandbox_policy.type must be workspaceWrite')
+    writable_roots = sandbox_policy.get('writableRoots')
+    if writable_roots != ['$SYMPHONY_CURRENT_WORKSPACE']:
+        fail('turn_sandbox_policy writableRoots must contain only $SYMPHONY_CURRENT_WORKSPACE')
+    if sandbox_policy.get('networkAccess') is not False:
+        fail('turn_sandbox_policy.networkAccess must be false')
     command = codex.get('command', 'codex app-server') if isinstance(codex, dict) else None
     if not isinstance(command, str) or not command.strip():
         fail('codex.command is missing')

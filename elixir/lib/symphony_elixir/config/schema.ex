@@ -296,6 +296,111 @@ defmodule SymphonyElixir.Config.Schema do
     end
   end
 
+  defmodule Coordination do
+    @moduledoc false
+    use Ecto.Schema
+    import Ecto.Changeset
+
+    @primary_key false
+    embedded_schema do
+      field(:enabled, :boolean, default: false)
+      field(:allow_coding_delegation, :boolean, default: false)
+      field(:role, :string, default: "coding")
+      field(:accept_delegations, :boolean, default: false)
+      field(:delegation_targets, {:array, :string}, default: [])
+      field(:planner_workspace, :string)
+      field(:planner_codex_home, :string)
+      field(:state_root, :string, default: Path.join(System.user_home!(), ".local/state/symphony/coordination"))
+      field(:review_states, {:array, :string}, default: ["In Review"])
+      field(:review_required_labels, {:array, :string}, default: ["symphony-pilot-review"])
+      field(:max_decisions_per_assignment, :integer, default: 12)
+      field(:max_consecutive_no_progress, :integer, default: 2)
+      field(:max_review_cycles, :integer, default: 3)
+      field(:max_delegation_depth, :integer, default: 2)
+      field(:max_agent_executions, :integer, default: 12)
+      field(:max_total_tokens_per_assignment, :integer, default: 0)
+      field(:max_tokens_per_decision, :integer, default: 8_000)
+      field(:max_concurrent_decisions, :integer, default: 2)
+      field(:max_active_age_ms, :integer, default: 86_400_000)
+    end
+
+    @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
+    def changeset(schema, attrs) do
+      schema
+      |> cast(
+        attrs,
+        [
+          :enabled,
+          :allow_coding_delegation,
+          :role,
+          :accept_delegations,
+          :delegation_targets,
+          :planner_workspace,
+          :planner_codex_home,
+          :state_root,
+          :review_states,
+          :review_required_labels,
+          :max_decisions_per_assignment,
+          :max_consecutive_no_progress,
+          :max_review_cycles,
+          :max_delegation_depth,
+          :max_agent_executions,
+          :max_total_tokens_per_assignment,
+          :max_tokens_per_decision,
+          :max_concurrent_decisions,
+          :max_active_age_ms
+        ],
+        empty_values: []
+      )
+      |> validate_number(:max_decisions_per_assignment, greater_than: 0)
+      |> validate_number(:max_consecutive_no_progress, greater_than: 0)
+      |> validate_number(:max_review_cycles, greater_than: 0)
+      |> validate_number(:max_delegation_depth, greater_than_or_equal_to: 0)
+      |> validate_number(:max_agent_executions, greater_than: 0)
+      |> validate_number(:max_total_tokens_per_assignment, greater_than_or_equal_to: 0)
+      |> validate_number(:max_tokens_per_decision, greater_than: 0)
+      |> validate_number(:max_concurrent_decisions, greater_than: 0)
+      |> validate_number(:max_active_age_ms, greater_than: 0)
+      |> validate_length(:review_states, min: 1)
+      |> validate_length(:review_required_labels, min: 1)
+      |> validate_required([:role])
+      |> validate_length(:role, min: 1, max: 128)
+      |> validate_length(:delegation_targets, max: 20)
+      |> validate_delegation_targets()
+      |> validate_enabled_paths()
+    end
+
+    defp validate_enabled_paths(changeset) do
+      if get_field(changeset, :enabled) do
+        Enum.reduce([:planner_workspace, :planner_codex_home, :state_root], changeset, &validate_required_path/2)
+      else
+        changeset
+      end
+    end
+
+    defp validate_delegation_targets(changeset) do
+      validate_change(changeset, :delegation_targets, fn :delegation_targets, targets ->
+        valid? =
+          Enum.all?(targets, fn target ->
+            is_binary(target) and String.valid?(target) and String.trim(target) == target and
+              target != "" and byte_size(target) <= 128
+          end) and length(targets) == length(Enum.uniq(targets))
+
+        if valid?, do: [], else: [delegation_targets: "must contain unique, non-empty role names"]
+      end)
+    end
+
+    defp validate_required_path(field, changeset) do
+      value = get_field(changeset, field)
+
+      if is_binary(value) and String.trim(value) != "" do
+        changeset
+      else
+        add_error(changeset, field, "is required when coordination is enabled")
+      end
+    end
+  end
+
   defmodule Server do
     @moduledoc false
     use Ecto.Schema
@@ -324,6 +429,7 @@ defmodule SymphonyElixir.Config.Schema do
     embeds_one(:codex, Codex, on_replace: :update, defaults_to_struct: true)
     embeds_one(:hooks, Hooks, on_replace: :update, defaults_to_struct: true)
     embeds_one(:observability, Observability, on_replace: :update, defaults_to_struct: true)
+    embeds_one(:coordination, Coordination, on_replace: :update, defaults_to_struct: true)
     embeds_one(:server, Server, on_replace: :update, defaults_to_struct: true)
   end
 
@@ -336,7 +442,15 @@ defmodule SymphonyElixir.Config.Schema do
     |> apply_action(:validate)
     |> case do
       {:ok, settings} ->
-        {:ok, finalize_settings(settings)}
+        settings = finalize_settings(settings)
+
+        if settings.coordination.enabled and
+             (is_nil(settings.coordination.planner_workspace) or
+                is_nil(settings.coordination.planner_codex_home)) do
+          {:error, {:invalid_workflow_config, "coordination planner_workspace and planner_codex_home must resolve when enabled"}}
+        else
+          {:ok, settings}
+        end
 
       {:error, changeset} ->
         {:error, {:invalid_workflow_config, format_errors(changeset)}}
@@ -362,7 +476,7 @@ defmodule SymphonyElixir.Config.Schema do
   def resolve_runtime_turn_sandbox_policy(settings, workspace \\ nil, opts \\ []) do
     case settings.codex.turn_sandbox_policy do
       %{} = policy ->
-        {:ok, expand_policy_environment(policy)}
+        resolve_explicit_runtime_policy(policy, workspace, opts)
 
       _ ->
         workspace
@@ -418,6 +532,7 @@ defmodule SymphonyElixir.Config.Schema do
     |> cast_embed(:codex, with: &Codex.changeset/2)
     |> cast_embed(:hooks, with: &Hooks.changeset/2)
     |> cast_embed(:observability, with: &Observability.changeset/2)
+    |> cast_embed(:coordination, with: &Coordination.changeset/2)
     |> cast_embed(:server, with: &Server.changeset/2)
   end
 
@@ -498,7 +613,18 @@ defmodule SymphonyElixir.Config.Schema do
         turn_sandbox_policy: normalize_optional_map(settings.codex.turn_sandbox_policy)
     }
 
-    %{settings | tracker: tracker, workspace: workspace, codex: codex}
+    coordination = %{
+      settings.coordination
+      | planner_workspace: resolve_path_value(settings.coordination.planner_workspace, nil),
+        planner_codex_home: resolve_path_value(settings.coordination.planner_codex_home, nil),
+        state_root:
+          resolve_path_value(
+            settings.coordination.state_root,
+            Path.join(System.user_home!(), ".local/state/symphony/coordination")
+          )
+    }
+
+    %{settings | tracker: tracker, workspace: workspace, codex: codex, coordination: coordination}
   end
 
   defp normalized_project_slugs(provider, tracker) do
@@ -565,6 +691,8 @@ defmodule SymphonyElixir.Config.Schema do
   end
 
   defp resolve_secret_setting(value, _fallback), do: value
+
+  defp resolve_path_value(nil, default), do: default
 
   defp resolve_path_value(value, default) when is_binary(value) do
     case normalize_path_token(value) do
@@ -641,6 +769,63 @@ defmodule SymphonyElixir.Config.Schema do
   end
 
   defp expand_policy_environment(value), do: value
+
+  defp resolve_explicit_runtime_policy(policy, workspace, opts) do
+    with {:ok, policy} <- expand_current_workspace_token(policy, workspace, opts) do
+      {:ok, expand_policy_environment(policy)}
+    end
+  end
+
+  defp expand_current_workspace_token(value, workspace, opts) when is_map(value) do
+    Enum.reduce_while(value, {:ok, %{}}, fn {key, nested}, {:ok, acc} ->
+      case expand_current_workspace_token(nested, workspace, opts) do
+        {:ok, expanded} -> {:cont, {:ok, Map.put(acc, key, expanded)}}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp expand_current_workspace_token(value, workspace, opts) when is_list(value) do
+    Enum.reduce_while(value, {:ok, []}, fn nested, {:ok, acc} ->
+      case expand_current_workspace_token(nested, workspace, opts) do
+        {:ok, expanded} -> {:cont, {:ok, [expanded | acc]}}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, values} -> {:ok, Enum.reverse(values)}
+      error -> error
+    end
+  end
+
+  defp expand_current_workspace_token("$SYMPHONY_CURRENT_WORKSPACE", workspace, opts) do
+    with true <- is_binary(workspace) and workspace != "",
+         expanded <- Path.expand(workspace),
+         {:ok, canonical} <- canonical_workspace_token(expanded, opts) do
+      {:ok, canonical}
+    else
+      false -> {:error, {:unsafe_turn_sandbox_policy, :missing_current_workspace}}
+      {:error, reason} -> {:error, {:unsafe_turn_sandbox_policy, reason}}
+    end
+  end
+
+  defp expand_current_workspace_token(
+         "$SYMPHONY_CURRENT_WORKSPACE/" <> _suffix,
+         _workspace,
+         _opts
+       ) do
+    {:error, {:unsafe_turn_sandbox_policy, :invalid_current_workspace_token}}
+  end
+
+  defp expand_current_workspace_token(value, _workspace, _opts), do: {:ok, value}
+
+  defp canonical_workspace_token(path, opts) do
+    if Keyword.get(opts, :remote, false) do
+      {:ok, path}
+    else
+      PathSafety.canonicalize(path)
+    end
+  end
 
   defp normalize_secret_value(value) when is_binary(value) do
     if value == "", do: nil, else: value

@@ -41,6 +41,19 @@ You can also ask your favorite coding agent to help with the setup:
 > Set up Symphony for my repository based on
 > https://github.com/openai/symphony/blob/main/elixir/README.md
 
+The Elixir reference implementation also has an experimental, disabled-by-default LLM coordination
+path. It can recommend a bounded coding continuation, hand scoped work to an explicitly configured
+recipient lane, request cross-agent reconciliation, acknowledge an already routed independent review
+handoff, or block. Delegation, reconciliation targets, and recipient-lane acceptance are opt-in.
+Reconciliation uses the same bounded, durable specialist-report route as delegation and counts
+against its depth budget. Reviewer polling and all review, staging, integration, and publication
+authority remain in their existing host-controlled lanes. A specialist report returns to the
+originating coordinator for the next decision; the specialist cannot approve its own output. The
+bounded planning context is durably recorded before each planner call for restart recovery and audit.
+The coordinator may propose completion only when host eligibility verifies the exact candidate's
+independent review and non-legacy staging receipt; completion is recorded locally and does not change
+Linear state or protected bookmarks.
+
 ---
 
 ## License

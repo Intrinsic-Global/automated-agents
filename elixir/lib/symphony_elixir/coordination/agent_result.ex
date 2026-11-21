@@ -15,6 +15,88 @@ defmodule SymphonyElixir.Coordination.AgentResult do
   ]
   @result_outcomes ["completed", "review_requested", "candidate_ready", "blocked", "failed", "delegated"]
   @request_types ["independent_review", "specialist_investigation", "clarification", "evidence_request"]
+  @max_output_bytes 16_384
+
+  @spec output_schema() :: map()
+  @spec output_schema(String.t()) :: map()
+  def output_schema(role \\ "coding") when is_binary(role) and role != "" do
+    %{
+      "type" => "object",
+      "additionalProperties" => false,
+      "required" => @fields,
+      "properties" => %{
+        "schema" => %{"type" => "string", "enum" => [@schema]},
+        "assignment_id" => %{"type" => "string"},
+        "agent_role" => %{"type" => "string", "enum" => [role]},
+        "outcome" => %{"type" => "string", "enum" => @result_outcomes},
+        "summary" => %{"type" => "string"},
+        "candidate" => %{
+          "type" => ["object", "null"],
+          "additionalProperties" => false,
+          "required" => ["commit", "tree", "base_commit"],
+          "properties" => %{
+            "commit" => %{
+              "type" => "string",
+              "description" => "The exact commit ID currently pointed to by symphony/<issue> in this JJ workspace."
+            },
+            "tree" => %{
+              "type" => "string",
+              "description" => "The Git tree object ID for that exact commit."
+            },
+            "base_commit" => %{
+              "type" => "string",
+              "description" => "The pinned commit ID pointed to by symphony-base in this JJ workspace."
+            }
+          }
+        },
+        "findings" => %{
+          "type" => "array",
+          "items" => %{
+            "type" => "object",
+            "additionalProperties" => false,
+            "required" => ["id", "severity", "summary", "evidence_refs"],
+            "properties" => %{
+              "id" => %{"type" => "string"},
+              "severity" => %{"type" => "string", "enum" => ["low", "medium", "high", "critical"]},
+              "summary" => %{"type" => "string"},
+              "evidence_refs" => %{"type" => "array", "items" => %{"type" => "string"}}
+            }
+          }
+        },
+        "requests" => %{
+          "type" => "array",
+          "items" => %{
+            "type" => "object",
+            "additionalProperties" => false,
+            "required" => ["type", "scope"],
+            "properties" => %{
+              "type" => %{"type" => "string", "enum" => @request_types},
+              "scope" => %{"type" => "string"}
+            }
+          }
+        },
+        "evidence_refs" => %{"type" => "array", "items" => %{"type" => "string"}}
+      }
+    }
+  end
+
+  @spec extract(term(), String.t(), [String.t()]) ::
+          {:ok, map()} | {:error, :unstructured_result | :invalid_result}
+  def extract(%{"method" => "item/completed", "params" => %{"item" => %{"type" => "agentMessage", "text" => text}}}, assignment_id, allowed_roles)
+      when is_binary(text) and is_binary(assignment_id) and is_list(allowed_roles) do
+    if byte_size(text) <= @max_output_bytes do
+      with {:ok, decoded} when is_map(decoded) <- Jason.decode(String.trim(text)),
+           {:ok, result} <- validate(decoded, assignment_id, allowed_roles) do
+        {:ok, result}
+      else
+        _ -> {:error, :invalid_result}
+      end
+    else
+      {:error, :invalid_result}
+    end
+  end
+
+  def extract(_event, _assignment_id, _allowed_roles), do: {:error, :unstructured_result}
 
   @spec validate(map(), String.t(), [String.t()]) :: {:ok, map()} | {:error, atom()}
   def validate(result, assignment_id, allowed_roles)

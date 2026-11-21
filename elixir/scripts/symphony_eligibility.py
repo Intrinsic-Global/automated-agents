@@ -36,7 +36,7 @@ SCHEMA = 'symphony-issue-eligibility.v1'
 REVIEW_POLICY_VERSION = 'review-v1'
 TERMINAL_DEPENDENCY_STATE = 'done'
 DEFAULT_TERMINAL_STATES = {'done', 'canceled', 'cancelled', 'duplicate'}
-PHASES = ('dispatch', 'resume', 'review', 'integration_review', 'stage')
+PHASES = ('dispatch', 'resume', 'review', 'integration_review', 'stage', 'complete')
 
 
 def now():
@@ -610,7 +610,7 @@ def check_phase(issue, phase, explicit_config=None, explicit_state_dir=None, sta
     if not RE_ISSUE.fullmatch(issue):
         fail('invalid issue identifier: ' + str(issue))
     cfg = resolve_repo(issue, explicit_config)
-    if cfg.get('workspace_only') and phase in ('review', 'stage'):
+    if cfg.get('workspace_only') and phase in ('review', 'stage', 'complete'):
         fail(f"repository {cfg.get('name')} has no configured staging/review handoff")
     repo = Path(cfg['jj_repo']).expanduser()
     if not (repo / '.jj').exists():
@@ -684,7 +684,7 @@ def check_phase(issue, phase, explicit_config=None, explicit_state_dir=None, sta
     candidate = ((state.get('candidate') or {}).get('sha'))
     review_check = None
     review_identity_data = None
-    if phase in ('review', 'stage'):
+    if phase in ('review', 'stage', 'complete'):
         if not candidate or not RE_SHA.fullmatch(str(candidate)):
             status = 'blocked'
             reasons.append('candidate_missing')
@@ -717,7 +717,7 @@ def check_phase(issue, phase, explicit_config=None, explicit_state_dir=None, sta
             reasons.append('staging_base_missing')
         elif base != staging_tip:
             if jj_is_ancestor(repo, base, staging_tip):
-                if phase in ('review', 'stage'):
+                if phase in ('review', 'stage', 'complete'):
                     warnings.append('candidate_base_behind_staging; staging admission must reconcile and qualify the combined tree')
                 else:
                     status = 'stale'
@@ -725,11 +725,50 @@ def check_phase(issue, phase, explicit_config=None, explicit_state_dir=None, sta
             else:
                 status = 'diverged'
                 reasons.append('candidate_base_diverged_from_staging')
-        if phase == 'stage':
+        if phase in ('stage', 'complete'):
             review_check = review_state(issue, state, cfg, explicit_state_dir)
             if not review_check['ok']:
                 status = 'blocked'
                 reasons.append('review_invalid:' + str(review_check['reason']))
+
+        if phase == 'complete' and status == 'eligible':
+            receipt = state.get('staging') or {}
+            try:
+                if receipt.get('schema') != 'symphony-staging-receipt.v1':
+                    raise ValueError('staging_receipt_missing_or_unsupported')
+                if receipt.get('legacy_reconstructed') or receipt.get('integration_mode') == 'legacy-reconstructed':
+                    raise ValueError('staging_receipt_is_legacy')
+                if receipt.get('issue') != issue or receipt.get('repo') != cfg.get('name'):
+                    raise ValueError('staging_receipt_identity_mismatch')
+                if receipt.get('staging_bookmark') != cfg.get('staging_bookmark'):
+                    raise ValueError('staging_receipt_bookmark_mismatch')
+                if receipt.get('candidate_sha') != candidate:
+                    raise ValueError('staging_receipt_candidate_mismatch')
+                if receipt.get('base_sha') != base:
+                    raise ValueError('staging_receipt_base_mismatch')
+                inclusion = receipt.get('new_staging_sha')
+                if not RE_SHA.fullmatch(str(inclusion)):
+                    raise ValueError('staging_receipt_inclusion_invalid')
+                if inclusion != staging_tip and not jj_is_ancestor(repo, inclusion, staging_tip):
+                    raise ValueError('staging_receipt_not_in_current_history')
+                validated_tree = receipt.get('validated_tree')
+                if not RE_SHA.fullmatch(str(validated_tree)):
+                    raise ValueError('staging_receipt_tree_missing')
+                actual_tree = run(['git', '-C', str(repo), 'rev-parse', f'{inclusion}^{{tree}}'])
+                if actual_tree != validated_tree:
+                    raise ValueError('staging_receipt_tree_mismatch')
+                for field in ('tests', 'reviewed_tests'):
+                    values = receipt.get(field)
+                    if not isinstance(values, list) or not values or not all(
+                        isinstance(value, str) and value.strip() for value in values
+                    ):
+                        raise ValueError('staging_receipt_' + field + '_missing')
+                audit = receipt.get('audit')
+                if not isinstance(audit, dict) or (audit.get('required') and audit.get('verdict') != 'pass'):
+                    raise ValueError('staging_receipt_audit_invalid')
+            except Exception as exc:
+                status = 'blocked'
+                reasons.append('completion_evidence_invalid:' + str(exc))
 
         if phase == 'review' and status == 'eligible':
             try:
@@ -763,6 +802,14 @@ def check_phase(issue, phase, explicit_config=None, explicit_state_dir=None, sta
         'candidate': integration_manifest['source_commit'] if integration_manifest else candidate,
         'review_identity': (review_identity_data or {}).get('identity'),
         'review': review_check,
+        'staging_receipt': (
+            {
+                'candidate': (state.get('staging') or {}).get('candidate_sha'),
+                'inclusion': (state.get('staging') or {}).get('new_staging_sha'),
+                'validated_tree': (state.get('staging') or {}).get('validated_tree'),
+            }
+            if phase == 'complete' and status == 'eligible' else None
+        ),
         'checked_at': now(),
     }
 

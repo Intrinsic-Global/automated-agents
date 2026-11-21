@@ -55,11 +55,14 @@ defmodule SymphonyElixir.Coordination.Decision do
 
   def validate(_decision, _context, _opts), do: {:error, :invalid_decision}
 
-  defp validate_target("delegate", target, allowed_targets) when is_binary(target) do
+  defp validate_target(action, target, allowed_targets)
+       when action in ["delegate", "reconcile"] and is_binary(target) do
     if target in allowed_targets, do: :ok, else: {:error, :unauthorized_target}
   end
 
-  defp validate_target("delegate", nil, _allowed_targets), do: :ok
+  defp validate_target(action, nil, _allowed_targets) when action in ["delegate", "reconcile"],
+    do: {:error, :delegate_target_required}
+
   defp validate_target(action, nil, _allowed_targets) when is_binary(action), do: :ok
   defp validate_target(_action, _target, _allowed_targets), do: {:error, :invalid_decision}
 

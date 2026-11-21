@@ -7,6 +7,7 @@ defmodule SymphonyElixir.AppServerTest do
     workspace = Path.join(workspace_root, "planner")
     codex_home = Path.join(test_root, "codex-home")
     codex_binary = Path.join(test_root, "fake-codex")
+    previous_secret = System.get_env("SYMPHONY_PLANNER_TEST_SECRET")
 
     try do
       File.mkdir_p!(workspace)
@@ -14,6 +15,7 @@ defmodule SymphonyElixir.AppServerTest do
       File.write!(Path.join(codex_home, "auth.json"), "{}")
       File.chmod!(codex_home, 0o700)
       File.chmod!(Path.join(codex_home, "auth.json"), 0o600)
+      System.put_env("SYMPHONY_PLANNER_TEST_SECRET", "must-not-reach-planner")
 
       File.write!(codex_binary, """
       #!/bin/sh
@@ -22,6 +24,9 @@ defmodule SymphonyElixir.AppServerTest do
         *) exit 31 ;;
       esac
       test "$CODEX_HOME" = "#{codex_home}" || exit 32
+      test "$HOME" = "#{codex_home}" || exit 33
+      test -z "${SYMPHONY_PLANNER_TEST_SECRET:-}" || exit 34
+      test -n "$PATH" || exit 35
       printf '%s\\n' "$*" > "$CODEX_HOME/launch-options"
       while IFS= read -r line; do
         case "$line" in
@@ -60,6 +65,7 @@ defmodule SymphonyElixir.AppServerTest do
       assert thread_start["params"]["ephemeral"]
       assert thread_start["params"]["dynamicTools"] == []
     after
+      SymphonyElixir.TestSupport.restore_env("SYMPHONY_PLANNER_TEST_SECRET", previous_secret)
       File.rm_rf(test_root)
     end
   end
@@ -89,6 +95,31 @@ defmodule SymphonyElixir.AppServerTest do
       assert {:error, :unsafe_planner_codex_home} =
                AppServer.start_session(workspace, mode: :planner, codex_home: codex_home)
     after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "planner session rejects the operator's normal Codex home" do
+    test_root = Path.join(System.tmp_dir!(), "symphony-planner-shared-home-#{System.unique_integer([:positive])}")
+    workspace_root = Path.join(test_root, "workspaces")
+    workspace = Path.join(workspace_root, "planner")
+    codex_home = Path.join(test_root, "codex-home")
+    previous_codex_home = System.get_env("CODEX_HOME")
+
+    try do
+      File.mkdir_p!(workspace)
+      File.mkdir_p!(codex_home)
+      File.write!(Path.join(codex_home, "auth.json"), "{}")
+      File.chmod!(codex_home, 0o700)
+      File.chmod!(Path.join(codex_home, "auth.json"), 0o600)
+      System.put_env("CODEX_HOME", codex_home)
+
+      write_workflow_file!(Workflow.workflow_file_path(), workspace_root: workspace_root)
+
+      assert {:error, :unsafe_planner_codex_home} =
+               AppServer.start_session(workspace, mode: :planner, codex_home: codex_home)
+    after
+      SymphonyElixir.TestSupport.restore_env("CODEX_HOME", previous_codex_home)
       File.rm_rf(test_root)
     end
   end

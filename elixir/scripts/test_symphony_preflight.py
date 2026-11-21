@@ -35,7 +35,15 @@ def workflow(role='coding', labels=None, states=None, projects=None):
             ),
             'active_states': states or (['In Review'] if reviewer else ['Todo', 'In Progress']),
         },
-        'codex': {'command': '$CODEX_BIN app-server'},
+        'codex': {
+            'command': '$CODEX_BIN app-server',
+            'thread_sandbox': 'workspace-write',
+            'turn_sandbox_policy': {
+                'type': 'workspaceWrite',
+                'writableRoots': ['$SYMPHONY_CURRENT_WORKSPACE'],
+                'networkAccess': False,
+            },
+        },
     }
 
 
@@ -70,6 +78,17 @@ class SymphonyPreflightTest(unittest.TestCase):
     def test_coding_lane_rejects_review_only_state(self):
         with self.assertRaisesRegex(ValueError, 'active states'):
             preflight.validate_config('coding', workflow(states=['In Review']))
+
+    def test_all_agents_require_issue_only_writes_and_disabled_network(self):
+        config = workflow()
+        config['codex']['turn_sandbox_policy']['writableRoots'] = ['$SYMPHONY_WORKSPACE_ROOT']
+        with self.assertRaisesRegex(ValueError, 'writableRoots'):
+            preflight.validate_config('coding', config)
+
+        config = workflow()
+        config['codex']['turn_sandbox_policy']['networkAccess'] = True
+        with self.assertRaisesRegex(ValueError, 'networkAccess'):
+            preflight.validate_config('coding', config)
 
     def test_pro_106_lane_is_pinned_to_one_issue(self):
         config = preflight.load_workflow(Path(__file__).resolve().parent.parent / 'WORKFLOW.pro-106.md')

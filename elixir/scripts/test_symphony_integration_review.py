@@ -43,8 +43,14 @@ class IntegrationReviewHandoffTest(unittest.TestCase):
         run(["jj", "-R", str(self.repo), "new", "-m", "candidate change"])
         self.source = review.resolve(self.repo, "@")
         self.target = review.resolve(self.repo, "integration")
+        run(["jj", "--ignore-working-copy", "-R", str(self.repo), "bookmark", "create", "main", "-r", self.target])
         for ref in ("agent-c-staging", "symphony-staging"):
             run(["jj", "--ignore-working-copy", "-R", str(self.repo), "bookmark", "create", ref, "-r", self.source])
+        self.remote = self.root / "origin.git"
+        run(["git", "init", "--bare", str(self.remote)])
+        run(["jj", "-R", str(self.repo), "git", "remote", "add", "origin", str(self.remote)])
+        run(["git", "-C", str(self.repo), "push", "origin", f"{self.target}:refs/heads/main"])
+        run(["jj", "-R", str(self.repo), "git", "fetch", "--remote", "origin", "--branch", "main"])
         self.review_root = self.root / "review-evidence"
         self.issue = "PRO-900"
         self.validation_path = self.root / "validation.log"

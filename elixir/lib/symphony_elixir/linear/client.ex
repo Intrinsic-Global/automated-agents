@@ -77,6 +77,15 @@ defmodule SymphonyElixir.Linear.Client do
             name
           }
         }
+        comments(first: 20) {
+          nodes {
+            body
+            createdAt
+            user {
+              id
+            }
+          }
+        }
         inverseRelations(first: $relationFirst) {
           nodes {
             type
@@ -522,6 +531,7 @@ defmodule SymphonyElixir.Linear.Client do
         url: issue["url"],
         assignee_id: assignee_field(assignee, "id"),
         blocked_by: blockers,
+        comments: extract_comments(issue),
         labels: extract_labels(issue),
         dispatchable: dispatchable?(state_name, blockers, assignee, assignee_filter),
         created_at: parse_datetime(issue["createdAt"]),
@@ -724,6 +734,30 @@ defmodule SymphonyElixir.Linear.Client do
   end
 
   defp extract_labels(_), do: []
+
+  defp extract_comments(issue) do
+    case get_in(issue, ["comments", "nodes"]) do
+      comments when is_list(comments) ->
+        comments
+        |> Enum.take(-20)
+        |> Enum.flat_map(fn
+          %{"body" => body} = comment when is_binary(body) ->
+            [
+              %{
+                "body" => body,
+                "created_at" => parse_datetime(comment["createdAt"]),
+                "user_id" => get_in(comment, ["user", "id"])
+              }
+            ]
+
+          _ ->
+            []
+        end)
+
+      _ ->
+        []
+    end
+  end
 
   defp extract_blockers(%{"inverseRelations" => %{"nodes" => inverse_relations}})
        when is_list(inverse_relations) do
