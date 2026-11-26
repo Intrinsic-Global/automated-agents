@@ -427,6 +427,7 @@ def promote(args: argparse.Namespace, manifest: dict, review_path: Path, decisio
     sys.path.insert(0, str(prf_dev_root / "src"))
     try:
         from prf_dev.integration import JJRepository, IntegrationError, preflight, promote as promote_integration, verify
+        from prf_dev.agent_auth import AgentAuthError, verify_response as verify_agent_response
     except ImportError as exc:
         raise ReviewError("prf-dev integration gate is unavailable") from exc
 
@@ -488,11 +489,29 @@ def promote(args: argparse.Namespace, manifest: dict, review_path: Path, decisio
             manifest["target_ref"],
             admission_path,
             staging_refs=staging_refs,
+            stability_report=os.environ.get("PRF_DEV_INTEGRATION_STABILITY_REPORT"),
+            require_stability=True,
         )
         write_exclusive(preflight_path, report)
         if report.get("status") != "ready":
             return {"promotion_status": "blocked", "preflight_report": str(preflight_path),
                     "blockers": report.get("blockers", [])}
+        repository_id = os.environ.get("PRF_DEV_INTEGRATION_REPOSITORY_ID", "").strip()
+        trust_policy = os.environ.get("PRF_DEV_INTEGRATION_AGENT_TRUST_POLICY", "").strip()
+        auth_state = os.environ.get("PRF_DEV_INTEGRATION_AGENT_AUTH_STATE", "").strip()
+        auth_response = os.environ.get("PRF_DEV_INTEGRATION_AGENT_AUTH_RESPONSE", "").strip()
+        if not all((repository_id, trust_policy, auth_state, auth_response)):
+            return {"promotion_status": "blocked", "preflight_report": str(preflight_path),
+                    "reason": "independent integration-promoter authorization is not configured"}
+        authorization = verify_agent_response(
+            gate_repo, repository_id=repository_id, workspace_id="agent-c-staging",
+            trust_path=Path(trust_policy), state_file=Path(auth_state),
+            response_file=Path(auth_response), ref=manifest["source_commit"],
+            role="integration-promoter", target_ref=manifest["target_ref"],
+        )
+        if (authorization.get("commit") != manifest["source_commit"]
+                or authorization.get("tree") != manifest["source_tree"]):
+            raise ReviewError("promoter authorization is not bound to the reviewed candidate")
         promoted = promote_integration(
             gate_repo,
             manifest["source_commit"],
@@ -502,9 +521,10 @@ def promote(args: argparse.Namespace, manifest: dict, review_path: Path, decisio
             report["report_sha256"],
             promotion_path,
             staging_refs=staging_refs,
+            promotion_authorization=authorization,
         )
         verification = verify(gate_repo, promotion_path)
-    except (IntegrationError, OSError) as exc:
+    except (ReviewError, IntegrationError, AgentAuthError, OSError) as exc:
         return {"promotion_status": "blocked", "admission_record": str(admission_path),
                 "preflight_report": str(preflight_path), "promotion_record": str(promotion_path),
                 "reason": str(exc)}

@@ -203,6 +203,21 @@ not use this automatic route. Inspect pending candidates with `--list-pending pr
 A durable batch record is retained under staging-integrations/batch-records. Integration still
 requires review and qualification of the exact combined interactive and Symphony histories; neither
 lane may advance the other's staging bookmark.
+
+`routine-source` admission also requires `PRF_DEV_ROUTINE_SIGNING_ENABLED=1` and host-only
+coder, reviewer, and stager signing configuration. Symphony reruns the configured candidate checks
+on the exact reviewed commit and full validation on the exact combined staging tree, both inside
+Bubblewrap with networking disabled, host home hidden, private temporary scratch filesystems, the
+candidate mounted as the only writable host-backed project path, and the check executable mounted
+read-only. It writes digest-bound
+`symphony.command-execution.v1` artifacts, passes them to `prf-dev routine stage --execution-receipts`,
+and verifies the resulting signed record before and after advancing `symphony-staging`. Missing
+configuration, a failed command, a changed tree, or failed signature verification blocks admission.
+Candidate checks receive a reduced environment; list other host credential files outside the hidden
+home in
+`SYMPHONY_MASKED_CREDENTIAL_PATHS`. These host-generated artifacts do not cryptographically
+authenticate the Symphony process or host. See the signing variables in `.env.example` and the
+[PRF staging runbook](docs/prf-automation-runbook.md).
 Linear blockers remain strict and require the full batch's accepted staging receipt.
 Conflict and validation failures preserve pending records without moving staging. If receipt writing
 or a Linear update fails after staging advances, reconcile the staging result and logs before retrying.

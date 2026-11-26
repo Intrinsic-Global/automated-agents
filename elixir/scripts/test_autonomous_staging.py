@@ -3,9 +3,12 @@
 import importlib.util
 import json
 import os
+import hashlib
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 GATE = Path(__file__).resolve().parents[1] / 'symphony-stage-reviewed.py'
@@ -60,6 +63,45 @@ class AutomaticStagingTests(unittest.TestCase):
     def test_missing_policy_root_fails_closed(self):
         with self.assertRaisesRegex(RuntimeError, 'separately configured qualification policy root'):
             gate.candidate_qualification_profile({}, ['src/example.clj'])
+
+    def test_routine_execution_record_binds_actual_runner_and_masks_environment(self):
+        bwrap = shutil.which('bwrap')
+        if bwrap is None:
+            self.skipTest('bwrap is unavailable')
+        with tempfile.TemporaryDirectory(prefix='symphony-execution-test-') as raw:
+            root = Path(raw)
+            workspace = root / 'candidate'
+            workspace.mkdir()
+            key = root / 'stager.key'
+            key.write_text('private fixture\n')
+            key.chmod(0o600)
+            with patch.dict(os.environ, {'SYMPHONY_TEST_SECRET': 'top-secret'}):
+                command = ['/bin/sh', '-c', f'test -z "$SYMPHONY_TEST_SECRET" && test ! -s {key} && printf isolated-pass']
+                output = gate._run_isolated(
+                    command,
+                    workspace, [str(key)],
+                )
+            self.assertEqual(0, output['exit_code'])
+            self.assertIn('isolated-pass', output['output'])
+            self.assertEqual(command, output['configured_argv'])
+            self.assertEqual(['/run/symphony-tools/command', *command[1:]], output['argv'])
+            self.assertIn('--unshare-net', output['runner_argv'])
+            self.assertIn('--tmpfs /home', ' '.join(output['runner_argv']))
+            self.assertIn(str(workspace.resolve()), output['runner_argv'])
+            self.assertIn('/workspace', output['runner_argv'])
+            self.assertIn(str(key.resolve()), output['masked_signer_keys'])
+            run_dir = root / 'evidence'
+            run_dir.mkdir(mode=0o700)
+            receipt = gate._record_execution(run_dir, 0, output, 'a' * 40, 'a' * 40)
+            artifact = json.loads(Path(receipt['ref']).read_text())
+            self.assertEqual('symphony.command-execution.v1', artifact['schema'])
+            self.assertEqual(hashlib.sha256(Path(receipt['ref']).read_bytes()).hexdigest(), receipt['sha256'])
+            self.assertEqual('passed', receipt['status'])
+
+    def test_routine_mode_requires_separate_signers_and_enabled_host_config(self):
+        with patch.dict(os.environ, {'PRF_DEV_ROUTINE_SIGNING_ENABLED': '0'}, clear=False):
+            with self.assertRaisesRegex(RuntimeError, 'requires PRF_DEV_ROUTINE_SIGNING_ENABLED=1'):
+                gate._routine_signing_config()
 
 
 if __name__ == '__main__':

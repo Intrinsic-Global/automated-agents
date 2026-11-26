@@ -31,6 +31,46 @@ writers must not move the other lane's bookmark.
 4. Inspect current lane activity with `./scripts/agents-status`. A completed worker invocation is
    not evidence that an issue passed review or staging.
 
+## Run the operator procedure with Codex
+
+The operator steps below can be assigned to a Codex agent running on the configured PRF host. The
+agent should use this runbook and the existing host commands as its procedure; no new daemon or
+merge service is needed. Give it a bounded task such as:
+
+> Advance eligible PRF candidates through staging qualification and prepare the next integration
+> review using `docs/prf-automation-runbook.md`. Inspect the pending queue and relevant Linear issue
+> scope, then select only a compatible batch whose combined behavior you can explain. Run the
+> documented qualification command and verify its batch record and receipts before proceeding.
+> Assemble the explicitly selected staging histories against the current `integration` target,
+> resolve no conflicts by guessing, run the configured full validation on the exact assembled tree,
+> and retain the required digest-bound evidence. Run the configured stability check, create a fresh
+> integration-review issue with the required labels and state, then prepare its manifest. Obtain
+> the required one-use promoter authorization for that exact candidate and current target before
+> routing the issue through the existing integration-reviewer lane. If that authorization is
+> unavailable, stop before routing and report the handoff needed. Otherwise monitor the host result.
+> If review requests code changes, preserve the decision and evidence, create a linked coding repair
+> issue in the affected PRF project with the `symphony-pilot` label, exact findings, and acceptance
+> checks, and route it through the normal coding and review lanes. Wait for the repair candidate to
+> pass review and staging qualification, then build
+> and submit a fresh aggregate candidate under a new integration-review issue. Never reuse a stale
+> manifest, candidate, decision, or authorization. Stop on host/environment blockers or after two
+> repair cycles and report what needs intervention. Keep candidate, target, issue list, and evidence
+> identities consistent throughout. Do not publish `main`.
+
+The agent may execute the existing staging qualification command, create the integration review,
+and route it only after the required promoter authorization is available. It must not treat a
+reviewer approval as promoter authority. Promotion requires a valid, one-use
+`integration-promoter` authorization bound to the exact candidate and current target; the
+authorization must come from the configured trusted challenge process or an explicitly approved
+host policy. If it is unavailable, stop before routing and report the handoff needed. Do not expose
+the decrypted response or challenge state in the agent workspace or task transcript.
+
+At the end, have Codex report the selected issues, source and target commits, validation commands
+and evidence locations, review issue, promotion result (if authorized), and any reconciliation
+needed. A successful command exit alone is not completion: verify the recorded refs, receipts, and
+Linear states described below. This task can be rerun after a blocker only after inspecting retained
+records and deciding whether it is safe to retry; never repeat a consumed authorization.
+
 ## Inspect and qualify pending candidates
 
 Run these commands from `elixir/` in a shell with the host environment loaded:
@@ -54,6 +94,21 @@ candidates with current `symphony-staging`, rejects conflicts, runs configured f
 and advances only `symphony-staging` after validation succeeds. It writes a durable batch record
 and per-candidate receipts. Linear issues move to Done only after accepted staging receipts are
 written. This is **operator-selected batch qualification**, not automatic merge-per-issue.
+
+Automatic `routine-source` staging additionally requires the host signing settings from
+`.env.example`. The host reruns configured candidate checks on the reviewed source commit and full
+validation on the combined staging tree inside Bubblewrap, records one digest-bound execution
+artifact per command, and passes those receipts to `prf-dev routine stage`. The signed routine
+record is verified against the exact staging result before the staging bookmark moves and again
+afterward. Missing signer configuration, an unavailable Bubblewrap namespace, failed validation,
+or a changed tree blocks staging. The sandbox receives no inherited Symphony credentials, hides
+host `/home`, provides private disposable `/tmp` and `/run` scratch filesystems, mounts the candidate
+workspace as its only writable host-backed project path at `/workspace`, mounts the invoked check
+executable read-only, and masks configured host credential files outside the hidden home. The signed
+artifact records configured and executed argv, runner argv, exit status,
+timestamps, output, and the exact tree tested; it is host evidence, not cryptographic process
+attestation. Production use still requires independent verification of the deployed launcher and
+host boundary.
 
 If conflict or validation fails, the pending records remain and staging is not advanced. Preserve
 the logs and workspaces, resolve the underlying issue, and require a new reviewed candidate when
@@ -97,6 +152,33 @@ command, each with `status: passed`, the exact candidate tree, the command strin
 path outside the checkout, and that log's SHA-256. The reviewer host rechecks those files and
 digests immediately before promotion.
 
+Before routing the integration-review issue, obtain the separate one-use integration-promoter
+authorization for the exact candidate and current `integration` target. The independent reviewer
+does not authorize promotion. Configure the host-only `PRF_DEV_INTEGRATION_*` paths in `.env`; keep
+the decrypted response and challenge state outside all agent/reviewer workspaces. For example:
+Also set `PRF_DEV_INTEGRATION_STABILITY_REPORT` to the successful stability-check report captured
+after review and qualification. The after-run hook requires that report and the separate promoter
+authorization; absent either one, it retains the decision and blocks promotion.
+
+```bash
+"$PRF_DEV_BIN" routine agent-challenge \
+  --repo "$PRF_JJ_REPO" \
+  --repository-id protocol-robustness-framework \
+  --workspace-id agent-c-staging \
+  --trust-policy "$PRF_DEV_INTEGRATION_AGENT_TRUST_POLICY" \
+  --challenge-file /path/to/private/integration-promoter.challenge \
+  --state-file "$PRF_DEV_INTEGRATION_AGENT_AUTH_STATE" \
+  --ref <assembled-candidate-commit> \
+  --role integration-promoter \
+  --target-ref integration
+```
+
+Complete the configured agent challenge and place its decrypted response at
+`$PRF_DEV_INTEGRATION_AGENT_AUTH_RESPONSE` before the reviewer after-run hook processes approval.
+The host consumes the response once and binds it again to the prepared source tree and target commit
+before promotion. If preflight or promotion becomes stale after consumption, reconcile the retained
+records and issue a new challenge for a fresh candidate/target; never reuse the response.
+
 ```bash
 python3 "$SYMPHONY_ELIXIR_ROOT/scripts/symphony_integration_review.py" prepare \
   --repo "$PRF_JJ_REPO" \
@@ -123,8 +205,15 @@ decision, builds the aggregate admission, and runs `prf-dev` preflight, conditio
 verification. It moves only the local `integration` bookmark after all checks pass, then marks the
 integration-review issue Done. Publishing `main` remains a separate authorized action. A rejected
 review does not produce approval evidence; the host moves the review issue to Todo and retains its
-findings. Address them, prepare a new manifest under a new integration-review issue, and do not rerun
-the model against the retained decision. A stale or blocked promotion also moves the review issue to
+findings. Do not rerun the model against that retained decision. For actionable code findings, the
+Codex operator creates a linked repair issue in Todo in the affected PRF project with the
+`symphony-pilot` label, exact finding, affected source issue(s), candidate/tree identity, and
+acceptance checks. The normal coding and review lanes process that issue. Only after the repair
+candidate passes review and staging qualification may the operator
+assemble and validate a new aggregate candidate and prepare a new manifest under a new
+integration-review issue. Link the repair issue to the prior review issue and affected source issue(s)
+so the evidence trail remains intact. Host/environment blockers are not coding work: stop, retain
+evidence, and report the needed host repair. A stale or blocked promotion also moves the review issue to
 Todo and leaves integration unchanged; inspect its retained admission, preflight, and promotion
 records before reconciliation. If promotion verifies but the Linear state update fails, reconcile
 the already-promoted bookmark and record before closing the review issue.
@@ -138,8 +227,12 @@ receipts. Preserve them with the aggregate staging record and validation logs. T
 
 For an ordinary candidate conflict or failed check, keep it off the shared staging bookmark, resolve
 it in its assigned workspace, rerun affected checks, publish a new candidate, and require review of
-that exact candidate. Do not rewrite another agent's workspace or repair a protected bookmark as a
-shortcut.
+that exact candidate. For an integration-review finding, create a linked Todo repair issue for the
+coding lane; do not send the integration-review issue itself to coding or reuse its pinned candidate.
+Wait for the repair issue's independent review and accepted staging receipt before reassembling
+integration. The repair issue must identify the original issue(s), integration-review attempt, exact
+finding, and acceptance checks. Do not rewrite another agent's workspace or repair a protected
+bookmark as a shortcut.
 
 For protected history or authority-bearing repairs, follow PRO-90's separate sequence: assessment,
 prior authorization, execution evidence, independent review, verification, and publication receipt

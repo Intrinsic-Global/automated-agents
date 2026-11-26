@@ -14,6 +14,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -211,6 +214,324 @@ def run(argv, cwd=None, log=None, check=True):
     if check and p.returncode:
         raise RuntimeError(f'{argv[0]} failed ({p.returncode}): {p.stdout[-900:]}')
     return p.stdout.strip()
+
+
+def _routine_signing_config():
+    """Load host-only routine signer settings; never pass them into candidate code."""
+    if os.environ.get('PRF_DEV_ROUTINE_SIGNING_ENABLED', '').lower() not in ('1', 'true', 'yes'):
+        raise RuntimeError('PRF routine-source staging requires PRF_DEV_ROUTINE_SIGNING_ENABLED=1')
+
+    required = {
+        'trust_policy': 'PRF_DEV_ROUTINE_TRUST_POLICY',
+        'coder_principal': 'PRF_DEV_ROUTINE_CODER_PRINCIPAL',
+        'coder_key': 'PRF_DEV_ROUTINE_CODER_KEY',
+        'reviewer_principal': 'PRF_DEV_ROUTINE_REVIEWER_PRINCIPAL',
+        'reviewer_key': 'PRF_DEV_ROUTINE_REVIEWER_KEY',
+        'stager_principal': 'PRF_DEV_ROUTINE_STAGER_PRINCIPAL',
+        'stager_key': 'PRF_DEV_ROUTINE_STAGER_KEY',
+    }
+    missing = [env_name for env_name in required.values() if not os.environ.get(env_name)]
+    if missing:
+        raise RuntimeError('Missing host routine-signing settings: ' + ', '.join(missing))
+
+    config = {name: os.environ[env_name] for name, env_name in required.items()}
+    config['trust_policy'] = Path(config['trust_policy']).expanduser()
+    if config['trust_policy'].is_symlink() or not config['trust_policy'].is_file():
+        raise RuntimeError('Routine trust policy must be a regular host-side file')
+    config['trust_policy'] = config['trust_policy'].resolve()
+
+    for name in ('coder_key', 'reviewer_key', 'stager_key'):
+        key = Path(config[name]).expanduser()
+        if key.is_symlink() or not key.is_file():
+            raise RuntimeError(f'{name} must be a regular host-side private key file')
+        mode = stat.S_IMODE(key.stat().st_mode)
+        if mode & 0o077:
+            raise RuntimeError(f'{name} must not be accessible by group or other users')
+        config[name] = key.resolve()
+
+    principals = [config['coder_principal'], config['reviewer_principal'], config['stager_principal']]
+    keys = [config['coder_key'], config['reviewer_key'], config['stager_key']]
+    if len(set(principals)) != 3 or len(set(keys)) != 3:
+        raise RuntimeError('Routine coder, reviewer, and stager principals and keys must be distinct')
+
+    executable = os.environ.get('PRF_DEV_BIN')
+    if not executable:
+        dev_root = os.environ.get('PRF_DEV_JJ_REPO')
+        executable = str(Path(dev_root).expanduser() / 'bin' / 'prf-dev') if dev_root else 'prf-dev'
+    resolved_executable = shutil.which(executable)
+    if resolved_executable is None:
+        raise RuntimeError('PRF_DEV_BIN does not resolve to an executable: ' + executable)
+    config['prf_dev_bin'] = str(Path(resolved_executable).resolve())
+    config['records_root'] = Path(os.environ.get(
+        'PRF_DEV_ROUTINE_RECORDS_ROOT', str(STAGE_ROOT / 'routine-records'))).expanduser().resolve()
+    config['masked_signer_keys'] = [str(key) for key in keys]
+    masked_credentials = set(config['masked_signer_keys'])
+    home = Path.home()
+    for path in (
+        home / '.codex' / 'auth.json', home / '.aws' / 'credentials', home / '.aws' / 'config',
+        home / '.netrc', home / '.npmrc', home / '.pypirc', home / '.docker' / 'config.json',
+        home / '.config' / 'gh' / 'hosts.yml', Path(__file__).resolve().parent / '.env',
+    ):
+        if path.is_file():
+            masked_credentials.add(str(path.resolve()))
+    ssh_root = home / '.ssh'
+    if ssh_root.is_dir():
+        for path in ssh_root.iterdir():
+            if path.is_file() and path.name.startswith('id_') and not path.name.endswith('.pub'):
+                masked_credentials.add(str(path.resolve()))
+    for raw_path in os.environ.get('SYMPHONY_MASKED_CREDENTIAL_PATHS', '').split(os.pathsep):
+        if raw_path.strip():
+            path = Path(raw_path.strip()).expanduser()
+            if path.is_symlink():
+                path = path.resolve()
+            if not path.is_file():
+                raise RuntimeError('Configured masked credential path must be a regular file: ' + str(path))
+            masked_credentials.add(str(path.resolve()))
+    config['masked_host_credentials'] = sorted(masked_credentials - set(config['masked_signer_keys']))
+    return config
+
+
+def _private_record_dir(root, issue, candidate, run_id):
+    if not re.fullmatch(r'[A-Z][A-Z0-9]*-[0-9]+', issue) or not RE_SHA.fullmatch(candidate):
+        raise RuntimeError('Invalid issue or candidate identity for routine evidence directory')
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = root
+    if path.is_symlink() or stat.S_IMODE(path.stat().st_mode) & 0o077:
+        raise RuntimeError('Routine records root must be private and must not be a symlink')
+    for component in (issue, candidate, run_id):
+        path = path / component
+        path.mkdir(mode=0o700, exist_ok=False)
+        if path.is_symlink() or stat.S_IMODE(path.stat().st_mode) & 0o077:
+            raise RuntimeError('Routine evidence directories must be private and must not be symlinks')
+    return path
+
+
+def _write_private(path, data):
+    """Create immutable private evidence and sync it before returning its digest."""
+    encoded = (json.dumps(data, sort_keys=True, indent=2) + '\n').encode()
+    return _write_private_bytes(path, encoded)
+
+
+def _write_private_bytes(path, encoded):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, 'O_NOFOLLOW'):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    try:
+        with os.fdopen(fd, 'wb', closefd=False) as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+    finally:
+        os.close(fd)
+    directory_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+    os.chmod(path, 0o400)
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _run_isolated(argv, cwd, signer_keys, extra_mask_paths=None, log=None):
+    """Run candidate-controlled code in the qualified Bubblewrap namespace."""
+    command = [str(value) for value in argv]
+    working = Path(cwd).resolve()
+    executable = shutil.which(command[0]) if '/' not in command[0] else command[0]
+    if executable is None or not Path(executable).is_file() or not os.access(executable, os.X_OK):
+        raise RuntimeError('Configured qualification command executable cannot be resolved: ' + command[0])
+    executable = str(Path(executable).resolve())
+    runtime_command = ['/run/symphony-tools/command', *command[1:]]
+    bwrap = shutil.which('bwrap')
+    if bwrap is None:
+        raise RuntimeError('bwrap is required for signed routine-source staging')
+    bwrap = str(Path(bwrap).resolve())
+    runner = [bwrap, '--die-with-parent', '--unshare-user', '--unshare-pid', '--unshare-net',
+              '--cap-drop', 'ALL', '--ro-bind', '/', '/', '--proc', '/proc', '--dev', '/dev',
+              '--tmpfs', '/run', '--tmpfs', '/tmp', '--tmpfs', '/home',
+              '--dir', '/run/symphony-tools', '--ro-bind', executable, '/run/symphony-tools/command',
+              '--dir', '/workspace',
+              '--bind', str(working), '/workspace', '--chdir', '/workspace']
+    for key in [*signer_keys, *(extra_mask_paths or [])]:
+        # Home is hidden as a whole. Explicit masks cover any credentials stored elsewhere.
+        if Path(key).is_relative_to(Path.home()):
+            continue
+        runner.extend(['--ro-bind', '/dev/null', str(key)])
+    runner.extend(['--', *runtime_command])
+
+    # Do not leak Linear, Codex, or signer configuration through the inherited environment.
+    safe_env = {
+        'PATH': '/run/symphony-tools:/usr/local/bin:/usr/bin:/bin',
+        'HOME': '/tmp',
+        'TMPDIR': '/tmp',
+        'XDG_CACHE_HOME': '/tmp/.cache',
+        'XDG_CONFIG_HOME': '/tmp/.config',
+        'XDG_DATA_HOME': '/tmp/.local/share',
+        'LANG': os.environ.get('LANG', 'C.UTF-8'),
+        'LC_ALL': os.environ.get('LC_ALL', 'C.UTF-8'),
+    }
+    if os.environ.get('JAVA_HOME'):
+        safe_env['JAVA_HOME'] = os.environ['JAVA_HOME']
+    started = time.time_ns()
+    result = subprocess.run(runner, cwd=working, env=safe_env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    finished = time.time_ns()
+    output = result.stdout or ''
+    if log is not None:
+        with open(log, 'a', encoding='utf-8') as stream:
+            stream.write('$ ' + shlex.join(command) + ' [isolated with Bubblewrap]'
+                         + f'\nexit={result.returncode}\n')
+    return {
+        'schema': 'symphony.command-execution.v1',
+        'configured_argv': command,
+        'argv': runtime_command,
+        'runner_argv': runner,
+        'masked_signer_keys': [str(Path(key).resolve()) for key in signer_keys],
+        'command': shlex.join(runtime_command),
+        'executable': executable,
+        'cwd': str(working),
+        'started_at_unix_ns': started,
+        'finished_at_unix_ns': finished,
+        'exit_code': result.returncode,
+        'output': output,
+    }
+
+
+def _record_execution(run_dir, index, result, tree_before, tree_after):
+    result['candidate_tree_before'] = tree_before
+    result['candidate_tree_after'] = tree_after
+    artifact_path = run_dir / f'execution-{index:02d}.json'
+    digest = _write_private(artifact_path, result)
+    return {
+        'command': result['command'],
+        'status': 'passed' if result['exit_code'] == 0 and tree_before == tree_after else 'failed',
+        'tree': tree_before,
+        'ref': str(artifact_path),
+        'sha256': digest,
+    }
+
+
+def _run_tree_bound_checks(repo, workspace, commands, expected_commit, expected_tree,
+                          signing, run_dir, index, log):
+    if not commands:
+        raise RuntimeError('Routine-source staging requires non-empty configured qualification commands')
+    receipts = []
+    for command in commands:
+        argv = [BB if str(part).lower() == 'bb' else str(part) for part in command]
+        if jj_commit(workspace, '@') != expected_commit:
+            raise RuntimeError('Qualification workspace changed before a configured command started')
+        result = _run_isolated(argv, workspace, signing['masked_signer_keys'],
+                               extra_mask_paths=signing['masked_host_credentials'], log=log)
+        run(['jj', '-R', str(workspace), 'status'])
+        after_commit = jj_commit(workspace, '@')
+        after_tree = commit_tree(repo, after_commit)
+        receipt = _record_execution(run_dir, index, result, expected_tree, after_tree)
+        receipts.append(receipt)
+        index += 1
+        if receipt['status'] != 'passed':
+            raise RuntimeError(
+                f'Isolated qualification failed or changed its tree; inspect private artifact {receipt["ref"]}')
+        if after_commit != expected_commit:
+            raise RuntimeError('Qualification changed the immutable workspace commit')
+    return receipts, index
+
+
+def _routine_candidate_checks(repo, record, repo_cfg, signing, run_dir, log):
+    commands = repo_cfg.get('candidate_validation') or []
+    if not commands:
+        raise RuntimeError('Routine-source staging requires configured candidate_validation commands')
+    workspace = STAGE_ROOT / 'candidate-checks' / repo_cfg['name'] / f'{record["issue"]}-{record["candidate_sha"][:12]}-{run_dir.name}'
+    workspace.parent.mkdir(parents=True, exist_ok=True)
+    name = f'symphony-candidate-check-{record["issue"].lower()}-{run_dir.name}'
+    run(['jj', '--at-operation', '@', '-R', str(repo), 'workspace', 'add', '--name', name,
+         '--revision', record['candidate_sha'], '--message',
+         f'Run isolated routine candidate checks for {record["issue"]}', str(workspace)])
+    parent = jj_commit(workspace, '@-')
+    commit = jj_commit(workspace, '@')
+    tree = commit_tree(repo, commit)
+    if parent != record['candidate_sha'] or tree != commit_tree(repo, record['candidate_sha']):
+        raise RuntimeError('Routine candidate check workspace does not have the exact reviewed candidate as its parent and tree')
+    return _run_tree_bound_checks(repo, workspace, commands, commit, tree,
+                                  signing, run_dir, 0, log)[0]
+
+
+def _run_routine_cli(signing, args):
+    output = run([signing['prf_dev_bin'], *args])
+    try:
+        return json.loads(output)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError('prf-dev routine command did not return a JSON record') from exc
+
+
+def _routine_sign_stage(repo, repo_cfg, record, old, staged_commit, execution_receipts,
+                        signing, run_dir):
+    """Bind the verified Symphony review and actual staging runs into prf-dev records."""
+    decision_path = Path(record['decision_path']).resolve()
+    decision_bytes = decision_path.read_bytes()
+    if hashlib.sha256(decision_bytes).hexdigest() != record['review_decision_sha256']:
+        raise RuntimeError('Reviewer decision changed before routine signing')
+    decision_evidence = run_dir / 'review-decision.json'
+    _write_private_bytes(decision_evidence, decision_bytes)
+
+    candidate_evidence = run_dir / 'candidate-submission-evidence.json'
+    _write_private(candidate_evidence, {
+        'schema': 'symphony.routine-candidate-evidence.v1',
+        'issue': record['issue'],
+        'repository_id': os.environ.get('PRF_DEV_ROUTINE_REPOSITORY_ID', 'prf'),
+        'candidate_commit': record['candidate_sha'],
+        'candidate_tree': commit_tree(repo, record['candidate_sha']),
+        'base_commit': record['base_sha'],
+        'changed_paths': record['changed_paths'],
+        'review_decision_sha256': record['review_decision_sha256'],
+        'staging_lane': 'symphony-staging',
+    })
+
+    submission = run_dir / 'submission.json'
+    review = run_dir / 'review.json'
+    staging_receipt = run_dir / 'staging.json'
+    receipts_path = run_dir / 'execution-receipts.json'
+    _write_private(receipts_path, execution_receipts)
+    repository_id = os.environ.get('PRF_DEV_ROUTINE_REPOSITORY_ID', 'prf')
+
+    _run_routine_cli(signing, [
+        'routine', 'submit', '--repo', repo, '--repository-id', repository_id,
+        '--issue', record['issue'], '--base-ref', record['base_sha'],
+        '--candidate-ref', record['candidate_sha'], '--signer', signing['coder_principal'],
+        '--key', signing['coder_key'], '--evidence', candidate_evidence,
+        '--trust-policy', signing['trust_policy'], '--output', submission,
+    ])
+    _run_routine_cli(signing, [
+        'routine', 'review', '--submission', submission, '--verdict', 'approved',
+        '--signer', signing['reviewer_principal'], '--key', signing['reviewer_key'],
+        '--evidence', decision_evidence, '--trust-policy', signing['trust_policy'],
+        '--output', review,
+    ])
+    _run_routine_cli(signing, [
+        'routine', 'stage', '--repo', repo, '--submission', submission, '--review', review,
+        '--staging-base-ref', record['base_sha'], '--staged-ref', staged_commit,
+        '--signer', signing['stager_principal'], '--key', signing['stager_key'],
+        '--execution-receipts', receipts_path, '--trust-policy', signing['trust_policy'],
+        '--output', staging_receipt,
+    ])
+    return {
+        'submission': str(submission),
+        'review': str(review),
+        'staging_receipt': str(staging_receipt),
+        'execution_receipts': str(receipts_path),
+        'staging_result_commit': staged_commit,
+    }
+
+
+def _verify_routine_stage(signing, repo, issue, candidate, staging_ref, attestation):
+    result = _run_routine_cli(signing, [
+        'routine', 'verify', '--repo', repo,
+        '--repository-id', os.environ.get('PRF_DEV_ROUTINE_REPOSITORY_ID', 'prf'),
+        '--issue', issue, '--candidate-ref', candidate, '--staging-ref', staging_ref,
+        '--submission', attestation['submission'], '--review', attestation['review'],
+        '--staging-receipt', attestation['staging_receipt'], '--trust-policy', signing['trust_policy'],
+    ])
+    if result.get('status') != 'verified':
+        raise RuntimeError('prf-dev routine verification did not return verified status')
 
 
 def jj(repo, *args, log=None):
@@ -437,7 +758,8 @@ def maybe_audit(repo, candidate, old, new, validated_tree, target, stage_log, re
 
 
 def staging_receipt(repo, repo_cfg, candidate, base, stack, old, new, mode, validated_tree,
-                    stage_log, validation, reviewed_tests, audit, qualification_profile=None):
+                    stage_log, validation, reviewed_tests, audit, qualification_profile=None,
+                    execution_receipts=None, routine_attestation=None):
     receipt = {
         'schema': 'symphony-staging-receipt.v1',
         'issue': ISSUE,
@@ -458,6 +780,8 @@ def staging_receipt(repo, repo_cfg, candidate, base, stack, old, new, mode, vali
         'tests': [' '.join(str(x) for x in c) for c in validation],
         'reviewed_tests': reviewed_tests,
         'qualification_profile': qualification_profile,
+        'execution_receipts': execution_receipts or [],
+        'routine_attestation': routine_attestation,
         'jj_operation_id': jj_op_id(repo),
         'audit': audit,
         'log': str(stage_log),
@@ -581,12 +905,13 @@ def qualify_pending(repo_name, selected_issues, automatic=False):
                      f"{record['base_sha']}..{record['candidate_sha']}"]).splitlines()
         if files != record['changed_paths'] or not files or any(not path_allowed(path, allowed) for path in files):
             raise RuntimeError(f'{issue_id} changed paths or configured scope differ from the queued candidate')
-        if automatic:
-            profile = candidate_qualification_profile(repo_doc, files)
-            if profile != record.get('qualification_profile'):
-                raise RuntimeError(f'{issue_id} qualification profile or policy digest changed after review')
-            if not profile.get('automated_source_staging'):
-                raise RuntimeError(f'{issue_id} profile {profile.get("profile_id")} does not permit automated staging')
+        profile = candidate_qualification_profile(repo_doc, files) if repo_name == 'prf' else None
+        if record.get('qualification_profile') is not None and profile != record.get('qualification_profile'):
+            raise RuntimeError(f'{issue_id} qualification profile or policy digest changed after review')
+        record['_resolved_qualification_profile'] = profile or record.get('qualification_profile')
+        if automatic and (not profile or not profile.get('automated_source_staging')):
+            profile_id = profile.get('profile_id') if profile else 'missing'
+            raise RuntimeError(f'{issue_id} profile {profile_id} does not permit automatic staging')
     path_owners = {}
     for record in pending:
         for changed_path in record['changed_paths']:
@@ -594,6 +919,14 @@ def qualify_pending(repo_name, selected_issues, automatic=False):
     overlaps = {path: owners for path, owners in path_owners.items() if len(owners) > 1}
     if overlaps:
         raise RuntimeError('Batch candidates overlap; select a compatible subset: ' + json.dumps(overlaps, sort_keys=True))
+
+    routine_source_mode = any(
+        (record.get('_resolved_qualification_profile') or {}).get('profile_id') == 'routine-source'
+        for record in pending
+    )
+    if routine_source_mode and len(pending) != 1:
+        raise RuntimeError('Signed routine-source staging admits one exact reviewed candidate at a time')
+    signing = _routine_signing_config() if routine_source_mode else None
 
     cfg = dict(document['repos'][repo_name])
     cfg['name'] = repo_name
@@ -617,7 +950,7 @@ def qualify_pending(repo_name, selected_issues, automatic=False):
                 profile = candidate_qualification_profile(repo_doc, record['changed_paths'])
                 if profile != record.get('qualification_profile') or not profile.get('automated_source_staging'):
                     raise RuntimeError(f'{issue_id} qualification policy changed or no longer permits automatic staging')
-            stage_eligibility(issue_id, old, require_receipts=automatic)
+            stage_eligibility(issue_id, old, require_receipts=automatic or routine_source_mode)
             producer = Path(record['producer'])
             current = run(['git', '-C', str(producer), 'rev-parse', 'refs/heads/' + record['bookmark']])
             if current != record['candidate_sha']:
@@ -648,7 +981,7 @@ def qualify_pending(repo_name, selected_issues, automatic=False):
         workspace_name = f'symphony-stage-batch-{repo_name}-{batch_id}'
         if target.exists():
             raise RuntimeError(f'Existing batch workspace; preserve and inspect: {target}')
-        args = ['jj', '--ignore-working-copy', '-R', str(repo), 'workspace', 'add', '--name', workspace_name]
+        args = ['jj', '--at-operation', '@', '-R', str(repo), 'workspace', 'add', '--name', workspace_name]
         for revision in [staging, *revisions]:
             args.extend(['--revision', revision])
         args.extend(['--message', f'Qualify reviewed staging batch {batch_id}', str(target)])
@@ -657,34 +990,69 @@ def qualify_pending(repo_name, selected_issues, automatic=False):
         if conflicts:
             raise RuntimeError('Combined batch has conflicts; staging was not advanced')
         log_path = STAGE_ROOT / f'batch-{repo_name}-{batch_id}-validation.log'
+        routine_attestation = None
+        execution_receipts = []
+        run_dir = None
+        if routine_source_mode:
+            run_dir = _private_record_dir(
+                signing['records_root'], pending[0]['issue'], pending[0]['candidate_sha'], batch_id)
+            execution_receipts.extend(
+                _routine_candidate_checks(repo, pending[0], cfg, signing, run_dir, log_path))
         format_command = cfg.get('format_command')
         if format_command:
             before_format = jj_commit(target, '@')
+            before_format_tree = commit_tree(repo, before_format)
             command = [BB if str(part).lower() == 'bb' else part for part in format_command]
-            run(command, cwd=target, log=log_path)
+            if routine_source_mode:
+                result = _run_isolated(command, target, signing['masked_signer_keys'],
+                                       extra_mask_paths=signing['masked_host_credentials'], log=log_path)
+            else:
+                run(command, cwd=target, log=log_path)
             run(['jj', '-R', str(target), 'status'])
-            if jj_commit(target, '@') != before_format:
+            after_format = jj_commit(target, '@')
+            if routine_source_mode:
+                format_receipt = _record_execution(
+                    run_dir, len(execution_receipts), result, before_format_tree,
+                    commit_tree(repo, after_format))
+                execution_receipts.append(format_receipt)
+                if format_receipt['status'] != 'passed':
+                    raise RuntimeError(f'Isolated formatter failed or changed the tree; inspect private artifact {format_receipt["ref"]}')
+            if after_format != before_format:
                 raise RuntimeError('Formatter changed the combined candidate; reformat and re-review before qualification')
         before = jj_commit(target, '@')
         validated_tree = commit_tree(repo, before)
         validation = cfg.get('validation') or [['bb', 'validate'], ['bb', 'backstop']]
-        for command in validation:
-            argv = [BB if str(part).lower() == 'bb' else part for part in command]
-            run(argv, cwd=target, log=log_path)
-        run(['jj', '-R', str(target), 'status'])
-        if jj_commit(target, '@') != before:
-            raise RuntimeError('Full validation changed the candidate tree; staging was not advanced')
+        if routine_source_mode:
+            stage_receipts, _ = _run_tree_bound_checks(
+                repo, target, validation, before, validated_tree,
+                signing, run_dir, len(execution_receipts), log_path)
+            execution_receipts.extend(stage_receipts)
+        else:
+            for command in validation:
+                argv = [BB if str(part).lower() == 'bb' else part for part in command]
+                run(argv, cwd=target, log=log_path)
+            run(['jj', '-R', str(target), 'status'])
+            if jj_commit(target, '@') != before:
+                raise RuntimeError('Full validation changed the candidate tree; staging was not advanced')
         if jj_commit(repo, staging) != old:
             raise RuntimeError('Concurrent stage movement detected; staging was not advanced')
         audits = [
             maybe_audit(repo, record['candidate_sha'], old, before, validated_tree, target, log_path,
-                        required_override=automatic)
+                        required_override=automatic or routine_source_mode)
             for record in pending
         ]
+        if routine_source_mode:
+            routine_attestation = _routine_sign_stage(
+                repo, cfg, pending[0], old, before, execution_receipts, signing, run_dir)
+            _verify_routine_stage(signing, repo, pending[0]['issue'], pending[0]['candidate_sha'],
+                                  before, routine_attestation)
         jj(target, 'bookmark', 'set', '--revision', '@', staging, log=log_path)
         new = jj_commit(repo, staging)
         if new != before:
             raise RuntimeError('Staging bookmark differs from qualified batch tree')
+        if routine_source_mode:
+            _verify_routine_stage(signing, repo, pending[0]['issue'], pending[0]['candidate_sha'],
+                                  staging, routine_attestation)
         batch_record = {
             'schema': 'symphony-staging-batch.v1',
             'batch_id': batch_id,
@@ -695,6 +1063,8 @@ def qualify_pending(repo_name, selected_issues, automatic=False):
             'validated_tree': validated_tree,
             'validation': [' '.join(str(x) for x in command) for command in validation],
             'validation_log': str(log_path),
+            'execution_receipts': execution_receipts,
+            'routine_attestation': routine_attestation,
             'jj_operation_id': jj_op_id(repo),
             'candidates': [
                 {'issue': record['issue'], 'candidate_sha': record['candidate_sha'],
@@ -724,7 +1094,8 @@ def qualify_pending(repo_name, selected_issues, automatic=False):
                 repo, cfg, record['candidate_sha'], record['base_sha'], record['candidate_commits'],
                 old, new, 'batch-merge', validated_tree, log_path, validation,
                 record['reviewed_tests'], audit,
-                record.get('qualification_profile'),
+                record.get('_resolved_qualification_profile') or record.get('qualification_profile'),
+                execution_receipts, routine_attestation,
             )
             if eligibility is not None:
                 eligibility.record_staging(issue_id, receipt, explicit_config=REPO_CONFIG_PATH)
@@ -733,6 +1104,8 @@ def qualify_pending(repo_name, selected_issues, automatic=False):
                 'repo': repo_name, 'candidate_sha': record['candidate_sha'], 'base_sha': record['base_sha'],
                 'old_staging_sha': old, 'new_staging_sha': new, 'validated_tree': validated_tree,
                 'validation': validation, 'validation_log': str(log_path),
+                'execution_receipts': execution_receipts,
+                'routine_attestation': routine_attestation,
                 'batch_record': str(batch_record_path), 'receipt_path': receipt['receipt_path'],
             }
             decision = Path(record['decision_path'])

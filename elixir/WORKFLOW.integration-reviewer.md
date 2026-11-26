@@ -107,9 +107,13 @@ the list is empty.
 The host after-run hook validates the decision against the prepared manifest, current JJ refs, and
 the exact-tree aggregate staging qualification record. On approval it writes a
 `prf-dev.integration-review.v1` record, assembles the aggregate admission, and runs
-`prf-dev` preflight, conditional promotion, and verification. It advances only `integration`, and
-only if every evidence digest, workspace audit, source/target identity, and fast-forward check
-passes. It marks this Linear review issue Done only after promotion verification. A rejected review
+`prf-dev` preflight. Conditional promotion also requires a separate, one-use
+`integration-promoter` authorization bound to this exact source commit/tree and the current
+`integration` target; the reviewer decision does not supply this authority. If that authorization is
+missing, stale, or invalid, the host blocks before moving any bookmark. With valid authorization it
+promotes conditionally, verifies the promotion, and advances only `integration` if every evidence
+digest, workspace audit, source/target identity, and fast-forward check passes. It marks this Linear
+review issue Done only after promotion verification. A rejected review
 or blocked gate moves it to Todo after retaining evidence, removing it from this lane's active state
 and preventing a repeated model turn. It never pushes or publishes `main`.
 

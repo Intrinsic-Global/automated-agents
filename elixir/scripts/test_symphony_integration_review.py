@@ -9,12 +9,17 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from argparse import Namespace
 from unittest.mock import patch
 
-
 SCRIPT = Path(__file__).with_name("symphony_integration_review.py")
+PRF_DEV_ROOT = Path(__file__).resolve().parents[3] / "prf-dev"
+sys.path.insert(0, str(PRF_DEV_ROOT / "src"))
+from prf_dev.integration import JJRepository, staging_stability_snapshot, check_staging_stability
+
+
 spec = importlib.util.spec_from_file_location("symphony_integration_review", SCRIPT)
 review = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = review
@@ -51,6 +56,13 @@ class IntegrationReviewHandoffTest(unittest.TestCase):
         run(["jj", "-R", str(self.repo), "git", "remote", "add", "origin", str(self.remote)])
         run(["git", "-C", str(self.repo), "push", "origin", f"{self.target}:refs/heads/main"])
         run(["jj", "-R", str(self.repo), "git", "fetch", "--remote", "origin", "--branch", "main"])
+        now = int(time.time())
+        snapshot = staging_stability_snapshot(JJRepository(self.repo), observed_at=now - 601)
+        snapshot_path = self.root / "staging-stability-snapshot.json"
+        snapshot_path.write_text(json.dumps(snapshot), encoding="utf-8")
+        self.stability_path = self.root / "staging-stability-check.json"
+        stability = check_staging_stability(JJRepository(self.repo), snapshot_path, now=now)
+        self.stability_path.write_text(json.dumps(stability), encoding="utf-8")
         self.review_root = self.root / "review-evidence"
         self.issue = "PRO-900"
         self.validation_path = self.root / "validation.log"
@@ -120,17 +132,60 @@ class IntegrationReviewHandoffTest(unittest.TestCase):
         }
         decision_path = workspace / "review-decision.json"
         decision_path.write_text(json.dumps(decision), encoding="utf-8")
-        with patch.dict(os.environ, {"SYMPHONY_REVIEWER_ID": "symphony-integration-reviewer"}):
+        authorization = {
+            "status": "authenticated", "principal": "agent-c-staging",
+            "role": "integration-promoter", "repository_id": "protocol-robustness-framework",
+            "commit": manifest["source_commit"], "tree": manifest["source_tree"],
+            "target_ref": "integration", "target_commit": manifest["target_commit"],
+            "trust_policy_root": "sha256:" + "f" * 64,
+            "challenge_id": "test-challenge", "consumed_at": int(time.time()),
+        }
+        with patch.dict(os.environ, {
+            "SYMPHONY_REVIEWER_ID": "symphony-integration-reviewer",
+            "PRF_DEV_ROOT": str(PRF_DEV_ROOT),
+            "PRF_DEV_INTEGRATION_REPOSITORY_ID": "protocol-robustness-framework",
+            "PRF_DEV_INTEGRATION_STABILITY_REPORT": str(self.stability_path),
+            "PRF_DEV_INTEGRATION_AGENT_TRUST_POLICY": str(self.root / "trust.json"),
+            "PRF_DEV_INTEGRATION_AGENT_AUTH_STATE": str(self.root / "auth-state.json"),
+            "PRF_DEV_INTEGRATION_AGENT_AUTH_RESPONSE": str(self.root / "auth-response.json"),
+        }), patch("prf_dev.agent_auth.verify_response", return_value=authorization) as verify_auth:
             result = review.record(Namespace(
                 issue=self.issue, repo=self.repo, review_root=self.review_root, decision=decision_path,
             ))
 
+        verify_auth.assert_called_once()
+        self.assertEqual("integration-promoter", verify_auth.call_args.kwargs["role"])
         self.assertEqual("approved", result["status"])
-        self.assertEqual("promoted", result["promotion_status"])
+        self.assertEqual("promoted", result["promotion_status"], result)
         record = json_load(Path(result["review_record"]))
         self.assertEqual("prf-dev.integration-review.v1", record["schema"])
         self.assertEqual(manifest["reviewed_commits"], record["reviewed_commits"])
         self.assertEqual(manifest["issues"], record["issues"])
+
+    def test_approved_review_without_separate_promoter_authorization_does_not_promote(self):
+        self.prepare(["PRO-101"])
+        manifest = self.manifest()
+        decision_path = self.root / "decision.json"
+        decision_path.write_text(json.dumps({
+            "schema": "symphony.integration-review-decision.v1", "status": "approved",
+            "source_commit": manifest["source_commit"], "target_commit": manifest["target_commit"],
+            "source_tree": manifest["source_tree"], "target_tree": manifest["target_tree"],
+            "reviewed_commits": manifest["reviewed_commits"], "reviewer": "symphony-integration-reviewer",
+            "issues": manifest["issues"], "findings": [],
+        }), encoding="utf-8")
+        with patch.dict(os.environ, {
+            "SYMPHONY_REVIEWER_ID": "symphony-integration-reviewer",
+            "PRF_DEV_ROOT": str(PRF_DEV_ROOT),
+            "PRF_DEV_INTEGRATION_STABILITY_REPORT": str(self.stability_path),
+        }, clear=False), patch("symphony_integration_review.transition_review_issue_to_state", return_value="todo"):
+            for name in ("PRF_DEV_INTEGRATION_REPOSITORY_ID", "PRF_DEV_INTEGRATION_AGENT_TRUST_POLICY",
+                         "PRF_DEV_INTEGRATION_AGENT_AUTH_STATE", "PRF_DEV_INTEGRATION_AGENT_AUTH_RESPONSE"):
+                os.environ.pop(name, None)
+            result = review.record(Namespace(
+                issue=self.issue, repo=self.repo, review_root=self.review_root, decision=decision_path,
+            ))
+        self.assertEqual("blocked", result["promotion_status"])
+        self.assertEqual(self.target, review.resolve(self.repo, "integration"))
 
     def test_prepare_and_context_accept_a_jj_workspace_path(self):
         workspace = self.root / "workspace"
