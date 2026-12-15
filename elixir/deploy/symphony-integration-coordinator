@@ -49,6 +49,12 @@ fi
 if [ -n "${SYMPHONY_COORDINATOR_REPAIR_COMMAND:-}" ]; then
     set -- "$@" --repair-command "$SYMPHONY_COORDINATOR_REPAIR_COMMAND"
 fi
+if [ "${SYMPHONY_COORDINATOR_ADVANCE_STAGING:-0}" = "1" ]; then
+    set -- "$@" --advance-staging
+fi
+if [ -n "${SYMPHONY_COORDINATOR_STAGE_REPO:-}" ]; then
+    set -- "$@" --stage-repo-name "$SYMPHONY_COORDINATOR_STAGE_REPO"
+fi
 if [ -n "${SYMPHONY_REPO_CONFIG:-}" ]; then
     set -- "$@" --repo-config "$SYMPHONY_REPO_CONFIG"
 fi

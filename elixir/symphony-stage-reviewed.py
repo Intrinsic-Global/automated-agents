@@ -993,7 +993,25 @@ def _finalize_batch_candidate(journal, entry, repo, repo_cfg):
     finalization['receipt_written'] = True
     _record_staging_once(issue_id, receipt, repo_cfg)
     finalization['eligibility_recorded'] = True
-    write_batch_journal(journal)
+    if (not finalization.get('candidate_registry')
+            or finalization.get('candidate_registry') == 'not-configured'):
+        registry_result = _sync_candidate_registry(repo, receipt)
+        if registry_result is None:
+            finalization['candidate_registry'] = 'not-configured'
+        elif registry_result.get('status') == 'error':
+            finalization['candidate_registry_error'] = registry_result.get('error')
+            # The bookmark has already moved, but the candidate is not yet
+            # discoverable by the integration coordinator.  Checkpoint the
+            # failure and keep the journal incomplete so resume retries the
+            # idempotent registry/disposition handoff before completing.
+            write_batch_journal(journal)
+            raise RuntimeError(
+                f"candidate registry sync failed for {issue_id}: "
+                f"{registry_result.get('error')}"
+            )
+        else:
+            finalization['candidate_registry'] = registry_result
+            finalization.pop('candidate_registry_error', None)
 
     result_path = Path(entry['decision_path']).with_name('integration-result.json')
     result = {
@@ -1227,8 +1245,11 @@ def resume_incomplete_batches_for_config(repo_name, repo_cfg, selected_issues=No
                 'rerun_issues': [], 'batch_ids': []}
     repo = Path(repo_cfg['jj_repo']).expanduser().resolve()
     staging = repo_cfg['staging_bookmark']
-    pending = _pending_identities(repo_name)
     with staging_lock(repo_name, staging):
+        # Pending records select which journal may be resumed.  Read them only
+        # after taking the same lock as staging writers so a concurrent queue
+        # update cannot be paired with stale recovery context.
+        pending = _pending_identities(repo_name)
         return _resume_incomplete_batches_locked(
             repo_name, repo_cfg, repo, staging, pending, selected_issues, allow_rerun,
             selected_candidates=selected_candidates, include_completed=include_completed)
@@ -1253,6 +1274,25 @@ def resume_incomplete_batches(repo_name, selected_issues=None, allow_rerun=True)
             qualify_pending(repo_name, issues)
             result = dict(result, status='rerun-completed')
     return result
+
+
+def _sync_candidate_registry(repo, receipt):
+    """Best-effort registry handoff after the staging commit point."""
+    registry_value = os.environ.get('PRF_DEV_CANDIDATE_REGISTRY', '').strip()
+    ledger_value = os.environ.get('PRF_DEV_DISPOSITION_LEDGER', '').strip()
+    if not registry_value or not ledger_value:
+        return None
+    try:
+        from symphony_candidate_registry import resolve_prf_dev, sync_staging_receipt
+        return sync_staging_receipt(
+            receipt,
+            repo=Path(repo),
+            registry=Path(registry_value).expanduser(),
+            ledger=Path(ledger_value).expanduser(),
+            prf_dev=resolve_prf_dev(),
+        )
+    except Exception as exc:
+        return {'status': 'error', 'error': str(exc)}
 
 
 def pending_dir(repo_name):
@@ -1395,6 +1435,24 @@ def _pending_identities(repo_name):
             'path': path,
         })
     return identities
+
+
+def _pending_selection_snapshot(repo_name, selected_issues):
+    """Return an exact, lock-comparable snapshot of the selected queue records."""
+    selected = set(selected_issues)
+    snapshot = []
+    for record in _pending_identities(repo_name):
+        if record.get('issue') not in selected:
+            continue
+        path = record['path']
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError('Pending staging record must be a regular file: ' + str(path))
+        snapshot.append((
+            str(record.get('issue')),
+            str(record.get('candidate_sha')),
+            hashlib.sha256(path.read_bytes()).hexdigest(),
+        ))
+    return sorted(snapshot)
 
 
 def _archive_pending_paths(repo_name, batch_id, paths):
@@ -1622,8 +1680,9 @@ def qualify_pending(repo_name, selected_issues, automatic=False, held_lock=None)
     if routine_source_mode and len(pending) != 1:
         raise RuntimeError('Signed routine-source staging admits one exact reviewed candidate at a time')
     signing = _routine_signing_config() if routine_source_mode else None
+    pending_snapshot = _pending_selection_snapshot(repo_name, selected)
     with staging_lock(repo_name, staging, held_lock):
-        if any(not record['path'].is_file() for record in pending):
+        if _pending_selection_snapshot(repo_name, selected) != pending_snapshot:
             raise RuntimeError('Pending queue changed while waiting for the staging lock; inspect and retry')
         old = jj_commit(repo, staging)
         revisions = []
@@ -2119,6 +2178,9 @@ def process(decision_path, dry_run=False, manual_apply=False, local=False):
             report['jj_operation_id'] = receipt.get('jj_operation_id')
             if eligibility is not None:
                 eligibility.record_staging(ISSUE, receipt, explicit_config=REPO_CONFIG_PATH)
+            registry_result = _sync_candidate_registry(repo, receipt)
+            if registry_result is not None:
+                report['candidate_registry'] = registry_result
         atomic_write_json(decision_path.with_name('integration-result.json'), report)
         if local:
             print(json.dumps(report,indent=2))

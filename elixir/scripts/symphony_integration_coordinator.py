@@ -57,6 +57,8 @@ from typing import Any, Callable, Sequence
 
 
 SCHEMA = "symphony.integration-coordinator-cycle.v1"
+STAGING_ADVANCE_SCHEMA = "symphony.staging-advance.v1"
+STAGING_RETRY_SECONDS = 300
 PLAN_SCHEMA = "prf-dev.dependency-closed-selection.v1"
 CYCLE_PLAN_SCHEMA = "prf-dev.integration-cycle-plan.v1"
 ASSEMBLY_SCHEMA = "prf-dev.integration-cycle-assembly.v1"
@@ -70,6 +72,7 @@ EXECUTION_SCHEMA = "symphony.command-execution.v1"
 REPAIR_SCHEMA = "symphony.repair-task.v1"
 REVIEW_SCRIPT = Path(__file__).resolve().with_name("symphony_integration_review.py")
 VALIDATION_HELPER = Path(__file__).resolve().with_name("symphony_integration_validate.py")
+STAGE_SCRIPT = Path(__file__).resolve().with_name("symphony-stage-reviewed.py")
 DEFAULT_REPO_CONFIG = Path(__file__).resolve().parents[1] / "symphony-repos.json"
 ISSUE_ID = re.compile(r"^[A-Z][A-Z0-9]+-[0-9]+$")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
@@ -517,6 +520,42 @@ def parse_command_list(value: Any) -> list[ValidationCommand]:
             return [ValidationCommand(parse_command_spec(item)) for item in value]
         return [ValidationCommand(list(value))]
     return [ValidationCommand(parse_command_spec(item)) for item in value]
+
+
+def pending_staging_records(env: dict[str, str], repo_name: str) -> list[dict[str, str]]:
+    workspaces = Path(env.get(
+        "SYMPHONY_WORKSPACES_ROOT", str(Path.home() / ".local/share/symphony/workspaces")
+    )).expanduser()
+    directory = workspaces / "staging-integrations" / "pending" / repo_name
+    if not directory.is_dir() or directory.is_symlink():
+        return []
+    records: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for path in sorted(directory.glob("*.json")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        issue = record.get("issue")
+        candidate = record.get("candidate_sha")
+        if (
+            record.get("schema") == "symphony-pending-stage.v1"
+            and record.get("repo") == repo_name
+            and isinstance(issue, str)
+            and ISSUE_ID.fullmatch(issue)
+            and HEX40.fullmatch(str(candidate or ""))
+            and HEX40.fullmatch(str(record.get("base_sha") or ""))
+            and issue not in seen
+        ):
+            seen.add(issue)
+            records.append({"issue": issue, "candidate_sha": str(candidate)})
+    return records
+
+
+def pending_staging_issues(env: dict[str, str], repo_name: str) -> list[str]:
+    return [record["issue"] for record in pending_staging_records(env, repo_name)]
 
 
 def load_validation_commands(args: argparse.Namespace, env: dict[str, str]) -> list[ValidationCommand]:
@@ -1244,6 +1283,145 @@ class Coordinator:
         except Exception as exc:  # fail closed with evidence, never silently continue
             self._block(state, name, [f"{type(exc).__name__}: {exc}"])
         return False
+
+    def _staging_advance_enabled(self) -> bool:
+        return bool(
+            getattr(self.args, "advance_staging", False)
+            or self.env.get("SYMPHONY_COORDINATOR_ADVANCE_STAGING", "").lower()
+            in {"1", "true", "yes"}
+        )
+
+    def _staging_repo_name(self) -> str:
+        return (
+            getattr(self.args, "stage_repo_name", None)
+            or self.env.get("SYMPHONY_COORDINATOR_STAGE_REPO")
+            or "prf"
+        )
+
+    def _staging_state_path(self, repo_name: str) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", repo_name).strip("-") or "repo"
+        return self.cycle_root / f"staging-advance-{safe}.json"
+
+    def _load_staging_advance_state(self, repo_name: str) -> dict[str, Any]:
+        path = self._staging_state_path(repo_name)
+        if not path.exists():
+            now = self._now()
+            return {
+                "schema": STAGING_ADVANCE_SCHEMA,
+                "cycle_id": path.stem,
+                "repo": repo_name,
+                "phase": "staging",
+                "status": "ready",
+                "commands": [],
+                "history": [],
+                "created_at": now,
+                "updated_at": now,
+            }
+        if path.is_symlink() or not path.is_file():
+            raise CoordinatorError(f"staging-advance state is missing or unsafe: {path}")
+        try:
+            state = read_json(path)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CoordinatorError(f"staging-advance state is unreadable: {path}") from exc
+        if not isinstance(state, dict) or state.get("schema") != STAGING_ADVANCE_SCHEMA:
+            raise CoordinatorError(f"staging-advance state has an unsupported schema: {path}")
+        state.setdefault("commands", [])
+        state.setdefault("history", [])
+        return state
+
+    def _advance_staging_before_discovery(self) -> dict[str, Any] | None:
+        """Advance reviewed pending staging work before candidate discovery.
+
+        This must run before ``_load_or_create_state``: on a fresh host the
+        first pending candidate is also the first registry/ledger entry, so
+        requiring a cycle state first would deadlock the autonomous path.
+        """
+        if not self._staging_advance_enabled():
+            return None
+        repo_name = self._staging_repo_name()
+        records = pending_staging_records(self.env, repo_name)
+        if not records:
+            return None
+        issues = [record["issue"] for record in records]
+        signature = sha256_bytes(canonical_json(records))
+        try:
+            state = self._load_staging_advance_state(repo_name)
+            previous = state.get("staging_advance") or {}
+            if previous.get("signature") == signature:
+                if previous.get("returncode") == 0:
+                    return previous
+                try:
+                    last_attempt = int(state.get("updated_at", 0))
+                except (TypeError, ValueError):
+                    last_attempt = 0
+                if self._now() - last_attempt < STAGING_RETRY_SECONDS:
+                    return previous
+            state.pop("staging_advance", None)
+            state_path = self._staging_state_path(repo_name)
+            saved_path, saved_dir = self.state_path, self.cycle_dir
+            self.state_path = state_path
+            self.cycle_dir = self.cycle_root / f"{state_path.stem}-artifacts"
+            try:
+                self._advance_staging(state, repo_name=repo_name, issues=issues)
+                advance = state.get("staging_advance")
+                if isinstance(advance, dict):
+                    advance["signature"] = signature
+                    state["staging_advance"] = advance
+                self._save(state)
+            finally:
+                self.state_path, self.cycle_dir = saved_path, saved_dir
+            return state.get("staging_advance")
+        except Exception as exc:
+            # Staging advancement is an optimization for already-admitted
+            # candidates and must never make the coordinator unavailable.
+            return {
+                "repo": repo_name,
+                "issues": issues,
+                "returncode": 1,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+    def _advance_staging(
+        self,
+        state: dict[str, Any],
+        *,
+        repo_name: str | None = None,
+        issues: Sequence[str] | None = None,
+    ) -> None:
+        """Optionally advance the existing pending staging queue first."""
+        if not self._staging_advance_enabled():
+            return
+        repo_name = repo_name or self._staging_repo_name()
+        issues = list(issues) if issues is not None else pending_staging_issues(self.env, repo_name)
+        if not issues:
+            return
+        result = self._run(
+            state,
+            "staging",
+            [sys.executable, str(STAGE_SCRIPT), "--qualify-pending", repo_name, *issues],
+            cwd=self.repo,
+            env=self._configured_child_env(),
+            timeout=3600,
+        )
+        state["staging_advance"] = {
+            "repo": repo_name,
+            "issues": issues,
+            "returncode": result.returncode,
+        }
+        self._save(state)
+        if result.returncode != 0:
+            # A staging failure must not prevent already-admitted unrelated
+            # candidates from progressing.  The plan below will still enforce
+            # exact admission/disposition evidence for anything it selects.
+            state.setdefault("history", []).append(
+                {
+                    "phase": "staging",
+                    "status": "blocked",
+                    "at": self._now(),
+                    "detail": self._result_detail(result),
+                }
+            )
+            self._save(state)
 
     def _ensure_plan(self, state: dict[str, Any]) -> None:
         if self._phase_complete(state, "plan"):
@@ -2527,6 +2705,7 @@ class Coordinator:
 
     # ------------------------------------------------------------------- run
     def run_once(self) -> dict[str, Any]:
+        staging_advance = self._advance_staging_before_discovery()
         try:
             state = self._load_or_create_state()
         except CoordinatorError as exc:
@@ -2551,6 +2730,19 @@ class Coordinator:
             }
         if state.get("phase") == "recorded":
             return state
+
+        if staging_advance is not None:
+            if staging_advance.get("returncode") not in (0, None) \
+                    and state.get("staging_advance") != staging_advance:
+                state.setdefault("history", []).append({
+                    "phase": "staging",
+                    "status": "blocked",
+                    "at": self._now(),
+                    "detail": staging_advance.get("error")
+                    or f"staging advance exited {staging_advance.get('returncode')}",
+                })
+            state["staging_advance"] = staging_advance
+            self._save(state)
 
         steps = (
             ("plan", lambda: self._ensure_plan(state)),
@@ -2683,6 +2875,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repo-config", type=Path, help="symphony-repos.json path")
     parser.add_argument("--repo-config-name", default=None, help="repo entry in symphony-repos.json (default: prf)")
     parser.add_argument("--auth-command", help="trusted authorization helper (overrides env)")
+    parser.add_argument(
+        "--advance-staging",
+        action="store_true",
+        help="qualify the existing pending staging queue before planning",
+    )
+    parser.add_argument(
+        "--stage-repo-name",
+        help="repository name for --advance-staging (default: prf)",
+    )
     parser.add_argument(
         "--repair-command",
         help="trusted repair dispatcher; receives the repair-task JSON path",

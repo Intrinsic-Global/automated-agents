@@ -294,6 +294,39 @@ class AutomaticStagingTests(unittest.TestCase):
                     with gate.staging_lock('prf', 'symphony-staging', held_lock=lock):
                         pass
 
+    def test_pending_selection_snapshot_detects_queue_change_under_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pending = root / 'pending' / 'prf'
+            pending.mkdir(parents=True)
+            selected = pending / ('PRO-1-' + 'a' * 40 + '.json')
+            unselected = pending / ('PRO-2-' + 'b' * 40 + '.json')
+            selected.write_text(json.dumps({
+                'schema': 'symphony-pending-stage.v1',
+                'repo': 'prf',
+                'issue': 'PRO-1',
+                'candidate_sha': 'a' * 40,
+            }), encoding='utf-8')
+            unselected.write_text(json.dumps({
+                'schema': 'symphony-pending-stage.v1',
+                'repo': 'prf',
+                'issue': 'PRO-2',
+                'candidate_sha': 'b' * 40,
+            }), encoding='utf-8')
+            with patch.object(gate, 'STAGE_ROOT', root):
+                before = gate._pending_selection_snapshot('prf', {'PRO-1'})
+                self.assertEqual('PRO-1', before[0][0])
+                self.assertEqual('a' * 40, before[0][1])
+                self.assertEqual(64, len(before[0][2]))
+                # A change to an unrelated pending issue must not block the
+                # selected candidate.
+                unselected.write_text(unselected.read_text().replace('b' * 40, 'c' * 40))
+                self.assertEqual(before, gate._pending_selection_snapshot('prf', {'PRO-1'}))
+                # Replacing the selected candidate while waiting for the lock
+                # must fail the exact-record comparison.
+                selected.write_text(selected.read_text().replace('a' * 40, 'd' * 40))
+                self.assertNotEqual(before, gate._pending_selection_snapshot('prf', {'PRO-1'}))
+
     def test_routine_mode_requires_separate_signers_and_enabled_host_config(self):
         with patch.dict(os.environ, {'PRF_DEV_ROUTINE_SIGNING_ENABLED': '0'}, clear=False):
             with self.assertRaisesRegex(RuntimeError, 'requires PRF_DEV_ROUTINE_SIGNING_ENABLED=1'):

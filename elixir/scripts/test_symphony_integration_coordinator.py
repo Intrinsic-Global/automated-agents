@@ -637,6 +637,149 @@ class CoordinatorTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.addCleanup(self.temporary.cleanup)
 
+    def pending_directory(self, repo="prf"):
+        directory = self.root / "workspaces" / "staging-integrations" / "pending" / repo
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+
+    def write_pending(self, directory, name, issue, *, repo="prf", schema="symphony-pending-stage.v1"):
+        path = directory / name
+        path.write_text(json.dumps({
+            "schema": schema,
+            "repo": repo,
+            "issue": issue,
+            "candidate_sha": "a" * 40,
+            "base_sha": "b" * 40,
+        }), encoding="utf-8")
+        return path
+
+    def stage_handler(self, harness, returncode=0):
+        original = harness.runner.handler
+
+        def handle(argv, cwd):
+            if len(argv) > 1 and Path(argv[1]).name == coordinator_module.STAGE_SCRIPT.name:
+                return returncode, "", "staging failed" if returncode else ""
+            return original(argv, cwd)
+
+        return handle
+
+    def staging_args(self, harness, *extra):
+        return harness.args(extra=["--advance-staging", "--stage-repo-name", "prf", *extra])
+
+    def test_pending_staging_issues_filters_records_and_preserves_order(self):
+        directory = self.pending_directory()
+        self.write_pending(directory, "20-second.json", "PRO-20")
+        self.write_pending(directory, "10-first.json", "PRO-10")
+        self.write_pending(directory, "duplicate.json", "PRO-20")
+        self.write_pending(directory, "wrong-schema.json", "PRO-30", schema="other.v1")
+        self.write_pending(directory, "wrong-repo.json", "PRO-40", repo="other")
+        self.write_pending(directory, "invalid-issue.json", "not-an-issue")
+        (directory / "broken.json").write_text("{not json", encoding="utf-8")
+
+        issues = coordinator_module.pending_staging_issues(
+            {"SYMPHONY_WORKSPACES_ROOT": str(self.root / "workspaces")}, "prf"
+        )
+
+        self.assertEqual(["PRO-10", "PRO-20"], issues)
+
+    def test_advance_staging_qualifies_pending_before_planning(self):
+        directory = self.pending_directory()
+        self.write_pending(directory, "PRO-10.json", "PRO-10")
+        self.write_pending(directory, "PRO-20.json", "PRO-20")
+        harness = CoordinatorHarness(self.root)
+        harness.runner.handler = self.stage_handler(harness)
+        env = harness.env(SYMPHONY_WORKSPACES_ROOT=str(self.root / "workspaces"))
+
+        state = harness.make_coordinator(self.staging_args(harness), env=env).run_once()
+
+        self.assertEqual("prepared", state["phase"])
+        self.assertEqual(["PRO-10", "PRO-20"], state["staging_advance"]["issues"])
+        self.assertEqual(0, state["staging_advance"]["returncode"])
+        stage_calls = harness.runner.commands("--qualify-pending")
+        self.assertEqual(1, len(stage_calls))
+        argv = stage_calls[0]["argv"]
+        self.assertEqual(["--qualify-pending", "prf", "PRO-10", "PRO-20"], argv[-4:])
+        stage_index = harness.runner.index_of("--qualify-pending")
+        plan_index = harness.runner.index_of("candidate", "plan")
+        self.assertLess(stage_index, plan_index)
+
+    def test_staging_failure_does_not_block_admitted_candidates(self):
+        directory = self.pending_directory()
+        self.write_pending(directory, "PRO-10.json", "PRO-10")
+        harness = CoordinatorHarness(self.root)
+        harness.runner.handler = self.stage_handler(harness, returncode=1)
+        env = harness.env(SYMPHONY_WORKSPACES_ROOT=str(self.root / "workspaces"))
+
+        state = harness.make_coordinator(self.staging_args(harness), env=env).run_once()
+
+        self.assertEqual("prepared", state["phase"])
+        self.assertEqual(1, state["staging_advance"]["returncode"])
+        self.assertTrue(any(
+            entry.get("phase") == "staging" and entry.get("status") == "blocked"
+            for entry in state["history"]
+        ))
+        self.assertTrue(harness.runner.commands("candidate", "plan"))
+
+    def test_staging_advance_is_opt_in(self):
+        directory = self.pending_directory()
+        self.write_pending(directory, "PRO-10.json", "PRO-10")
+        harness = CoordinatorHarness(self.root)
+        env = harness.env(SYMPHONY_WORKSPACES_ROOT=str(self.root / "workspaces"))
+
+        state = harness.make_coordinator(harness.args(), env=env).run_once()
+
+        self.assertNotIn("staging_advance", state)
+        self.assertFalse(harness.runner.commands("--qualify-pending"))
+
+    def test_first_pending_candidate_can_bootstrap_an_empty_ledger(self):
+        directory = self.pending_directory()
+        self.write_pending(directory, "PRO-10.json", "PRO-10")
+        harness = CoordinatorHarness(self.root, candidate_ids=[])
+        original = harness.runner.handler
+        stage_calls = []
+
+        def handle(argv, cwd):
+            if len(argv) > 1 and Path(argv[1]).name == coordinator_module.STAGE_SCRIPT.name:
+                stage_calls.append(argv)
+                harness.write_ledger([{
+                    "lane": "symphony",
+                    "commit": "a" * 40,
+                    "status": "INCLUDE",
+                    "candidate_id": CANDIDATE_A,
+                    "issue_refs": ["PRO-10"],
+                    "reason": "admitted after staging",
+                }])
+                return 0, "", ""
+            return original(argv, cwd)
+
+        harness.runner.handler = handle
+        env = harness.env(SYMPHONY_WORKSPACES_ROOT=str(self.root / "workspaces"))
+        coordinator = harness.make_coordinator(self.staging_args(harness), env=env)
+
+        first = coordinator.run_once()
+        second = coordinator.run_once()
+
+        self.assertEqual("prepared", first["phase"])
+        self.assertEqual(["PRO-10"], first["staging_advance"]["issues"])
+        self.assertEqual("prepared", second["phase"])
+        self.assertEqual(1, len(stage_calls), "successful staging must not be repeated")
+
+    def test_failed_bootstrap_staging_backs_off_without_blocking_discovery(self):
+        directory = self.pending_directory()
+        self.write_pending(directory, "PRO-10.json", "PRO-10")
+        harness = CoordinatorHarness(self.root, candidate_ids=[])
+        harness.runner.handler = self.stage_handler(harness, returncode=1)
+        env = harness.env(SYMPHONY_WORKSPACES_ROOT=str(self.root / "workspaces"))
+        coordinator = harness.make_coordinator(self.staging_args(harness), env=env)
+
+        first = coordinator.run_once()
+        second = coordinator.run_once()
+
+        self.assertEqual("blocked", first["phase"])
+        self.assertEqual("discover", first["blocked_phase"])
+        self.assertEqual("blocked", second["phase"])
+        self.assertEqual(1, len(harness.runner.commands("--qualify-pending")))
+
     def test_dependency_closure_is_used_for_cycle_plan_and_staging(self):
         harness = CoordinatorHarness(self.root)
         harness.plan_candidates = [

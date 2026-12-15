@@ -132,6 +132,17 @@ Configure the integration-promoter trust policy, challenge state/response paths,
 trusted authorization helper. The coordinator calls `symphony_integration_review.py
 authorize` before routing the review issue; the helper must write the decrypted response
 to `PRF_DEV_INTEGRATION_AGENT_AUTH_RESPONSE` without exposing it to candidate code.
+
+The coding lane's staging hook and the coordinator must share
+`PRF_DEV_CANDIDATE_REGISTRY`, `PRF_DEV_DISPOSITION_LEDGER`, and
+`SYMPHONY_WORKSPACES_ROOT`. The hook registers/admit each candidate at the staging
+commit point; the coordinator then reads those records through
+`SYMPHONY_COORDINATOR_REGISTRY` and `SYMPHONY_COORDINATOR_LEDGER`. Set
+`SYMPHONY_COORDINATOR_ADVANCE_STAGING=1` to let the coordinator run
+`symphony-stage-reviewed.py --qualify-pending` for reviewed pending records before
+planning. A staging failure is recorded but does not block already-admitted
+unrelated candidates.
+
 Optionally set `SYMPHONY_COORDINATOR_REPAIR_COMMAND` to a trusted dispatcher that accepts
 a `symphony.repair-task.v1` JSON path. The coordinator writes the task for validation,
 conflict, review, or promotion blockers and invokes the dispatcher at most twice per
