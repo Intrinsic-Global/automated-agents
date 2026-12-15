@@ -118,6 +118,14 @@ set, otherwise `~/Code/.symphony-logs`. The generated file is local and ignored 
 `--output PATH` to write elsewhere or `--json` to print machine-readable records. Run the command
 again to refresh it.
 
+When `SYMPHONY_COORDINATOR_ROOT` points at the integration coordinator's `--cycle-root`
+directory and that directory exists, the report also includes a compact integration-coordinator
+line: the newest non-`recorded` cycle (falling back to the newest cycle), its phase/status,
+review issue, included issues, update age, and any blockers. Unrelated or malformed JSON is
+ignored, and the section is omitted entirely when no coordinator state is configured or present.
+The JSON form adds a `coordinator` object only under the same condition. See
+[`deploy/README.md`](deploy/README.md) for the user-level systemd timer that refreshes the report.
+
 ## Configuration
 
 `WORKFLOW.md` contains YAML front matter and a Markdown body used as the Codex prompt. Start from
@@ -248,6 +256,18 @@ aggregate validation evidence, use the retained promoter authorization, generate
 report from the snapshot, and run the `prf-dev integration preflight/promote/verify` gate after
 independent approval. Promotion advances only local `integration`; publishing `main` remains
 separate.
+
+For unattended operation, `scripts/symphony_integration_coordinator.py` drives the same
+contracts as a deterministic state machine: it plans a dependency-closed candidate selection,
+assembles it in an isolated JJ workspace, runs validation through the Bubblewrap helper, prepares
+the aggregate staging record and integration-review manifest, obtains pre-routing promoter
+authorization, and waits for the existing integration-reviewer lane to promote and verify. It then
+records the integration epoch. Candidate-specific blockers are isolated with durable HOLD
+dispositions under `--apply`; unmappable blockers fail closed. Blocked validation, conflict, or
+review states also emit a bounded `symphony.repair-task.v1` handoff for a trusted repair
+dispatcher. The coordinator is dry-run by default and stores resumable state under
+`--cycle-root`; AWS user services and environment examples are in
+[`deploy/README.md`](deploy/README.md).
 
 For PRF lane launches, `./symphony` validates the selected workflow's project or exact issue scope,
 state, routing labels, workspace mount, and host tools before launch. It holds a `flock` lock for the lane's workspace root

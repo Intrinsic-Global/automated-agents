@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Symphony compact agent status
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Code/symphony/elixir
+EnvironmentFile=%h/.config/symphony/agents-status.env
+ExecStart=/usr/bin/python3 %h/Code/symphony/elixir/scripts/agents-status.py
+Nice=10
+UMask=0077

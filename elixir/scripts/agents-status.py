@@ -20,6 +20,8 @@ LINE_RE = re.compile(
 ISSUE_RE = re.compile(r"\bissue_identifier=(?P<issue>[A-Z][A-Z0-9]+-\d+)\b")
 REASONS_RE = re.compile(r"\breasons=(\[[^\]]*\])")
 ACTIVE_WINDOW = timedelta(minutes=15)
+COORDINATOR_SCHEMA = "symphony.integration-coordinator-cycle.v1"
+COORDINATOR_ROOT_ENV = "SYMPHONY_COORDINATOR_ROOT"
 
 
 def parse_args() -> argparse.Namespace:
@@ -204,7 +206,126 @@ def summarize_lanes(events: list[dict[str, str | datetime | None]]) -> list[dict
     return summaries
 
 
-def markdown(records: list[dict[str, str | None]], logs_root: Path) -> str:
+def coordinator_root() -> Path | None:
+    """Return the coordinator cycle directory when it is configured and present."""
+    raw = os.environ.get(COORDINATOR_ROOT_ENV, "").strip()
+    if not raw:
+        return None
+    root = Path(raw).expanduser()
+    return root if root.is_dir() else None
+
+
+def _string_list(value: object) -> list[str]:
+    if isinstance(value, str):
+        return [value.replace("\n", " ")] if value.strip() else []
+    if not isinstance(value, list):
+        return []
+    return [str(item).replace("\n", " ") for item in value if str(item).strip()]
+
+
+def _epoch_datetime(value: object) -> datetime | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return datetime.fromtimestamp(float(value), tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        pass
+    if isinstance(value, str):
+        return parse_timestamp(value)
+    return None
+
+
+def _cycle_sort_key(cycle: dict[str, object]) -> tuple[float, str]:
+    updated = _epoch_datetime(cycle.get("updated_at"))
+    timestamp = updated.timestamp() if updated is not None else 0.0
+    return (timestamp, str(cycle.get("cycle_id") or ""))
+
+
+def collect_coordinator_cycles(root: Path) -> list[dict[str, object]]:
+    """Read coordinator cycle state files, ignoring unrelated or unreadable JSON."""
+    cycles: list[dict[str, object]] = []
+    try:
+        paths = sorted(root.glob("*.json"))
+    except OSError:
+        return cycles
+    for path in paths:
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(document, dict) and document.get("schema") == COORDINATOR_SCHEMA:
+            cycles.append(document)
+    return cycles
+
+
+def coordinator_status(root: Path) -> dict[str, object] | None:
+    """Summarize the newest active integration-coordinator cycle in ``root``."""
+    cycles = collect_coordinator_cycles(root)
+    if not cycles:
+        return None
+    active = [cycle for cycle in cycles if cycle.get("phase") != "recorded"]
+    current = max(active or cycles, key=_cycle_sort_key)
+    now = datetime.now(timezone.utc)
+    updated = _epoch_datetime(current.get("updated_at"))
+    created = _epoch_datetime(current.get("created_at"))
+    review_issue = current.get("review_issue")
+    blocked_phase = current.get("blocked_phase")
+    return {
+        "root": str(root),
+        "cycle_id": str(current.get("cycle_id") or "unknown"),
+        "phase": str(current.get("phase") or "unknown"),
+        "status": str(current.get("status") or "unknown"),
+        "blocked_phase": str(blocked_phase) if blocked_phase else None,
+        "blockers": _string_list(current.get("blockers")),
+        "issues": _string_list(current.get("issues")),
+        "review_issue": str(review_issue) if review_issue else None,
+        "candidate_ids": _string_list(current.get("candidate_ids")),
+        "selected_candidate_ids": _string_list(current.get("selected_candidate_ids")),
+        "created_at": utc_text(created),
+        "updated_at": utc_text(updated),
+        "activity_age": age_text(updated, now),
+        "cycle_count": len(cycles),
+        "active_cycle_count": len(active),
+    }
+
+
+def _compact_values(values: list[str], limit: int) -> str:
+    shown = values[:limit]
+    suffix = f" +{len(values) - limit}" if len(values) > limit else ""
+    return ", ".join(shown) + suffix
+
+
+def coordinator_markdown(status: dict[str, object]) -> list[str]:
+    phase = str(status["phase"])
+    if status.get("blocked_phase"):
+        phase += f" ({status['blocked_phase']})"
+    parts = [
+        f"`{status['cycle_id']}`",
+        f"phase `{phase}`",
+        f"status `{status['status']}`",
+    ]
+    if status.get("review_issue"):
+        parts.append(f"review `{status['review_issue']}`")
+    issues = list(status.get("issues") or [])
+    if issues:
+        parts.append("issues " + _compact_values(issues, 4))
+    parts.append(f"updated {status.get('activity_age', 'unknown')}")
+    if int(status.get("active_cycle_count") or 0) > 1:
+        parts.append(f"{status['active_cycle_count']} active cycles")
+    lines = ["", "## Integration coordinator", "", " · ".join(parts)]
+    blockers = list(status.get("blockers") or [])
+    if blockers:
+        lines.extend(["", "Blockers: " + _compact_values(blockers, 2)])
+    return lines
+
+
+def markdown(
+    records: list[dict[str, str | None]],
+    logs_root: Path,
+    coordinator: dict[str, object] | None = None,
+) -> str:
     generated = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     lines = [
         "# Symphony agent status",
@@ -223,6 +344,8 @@ def markdown(records: list[dict[str, str | None]], logs_root: Path) -> str:
             lines.append("| " + " | ".join(str(value).replace("|", "\\|").replace("\n", " ") for value in values) + " |")
     else:
         lines.append("| — | — | — | no logs found | — | — | — | unknown |")
+    if coordinator:
+        lines.extend(coordinator_markdown(coordinator))
     lines.extend(["", "Refresh with `./scripts/agents-status`.", ""])
     return "\n".join(lines)
 
@@ -231,13 +354,18 @@ def main() -> int:
     args = parse_args()
     logs_root = args.logs_root.expanduser().resolve()
     records = summarize_lanes(collect_events(logs_root))
+    root = coordinator_root()
+    coordinator = coordinator_status(root) if root is not None else None
     if args.json:
-        print(json.dumps({"logs_root": str(logs_root), "agents": records}, indent=2))
+        payload: dict[str, object] = {"logs_root": str(logs_root), "agents": records}
+        if coordinator:
+            payload["coordinator"] = coordinator
+        print(json.dumps(payload, indent=2))
         return 0
 
     output = args.output.expanduser()
     output.parent.mkdir(parents=True, exist_ok=True)
-    content = markdown(records, logs_root)
+    content = markdown(records, logs_root, coordinator)
     temp_path = None
     try:
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=output.parent, delete=False) as handle:

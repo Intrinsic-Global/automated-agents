@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh Symphony agent status every 2 minutes
+
+[Timer]
+OnCalendar=*:0/2
+Persistent=true
+AccuracySec=30s
+RandomizedDelaySec=10s
+Unit=symphony-agents-status.service
+
+[Install]
+WantedBy=timers.target

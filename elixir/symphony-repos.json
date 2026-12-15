@@ -266,6 +266,7 @@
     "PRO-108": "prf",
     "PRO-46": "prf-evm",
     "PRO-20": "prf-site",
-    "PRO-106": "prf-dev"
+    "PRO-106": "prf-dev",
+    "PRO-*": "prf"
   }
 }

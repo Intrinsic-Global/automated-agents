@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read the versioned Symphony repository scope for an issue."""
 import argparse
+import fnmatch
 import json
 import os
 from pathlib import Path
@@ -24,8 +25,24 @@ def load(path=None):
     return document
 
 
+def resolve_repo_name(document, issue):
+    """Resolve an exact issue mapping first, then a unique wildcard mapping."""
+    mapping = document.get('issue_repos', {})
+    if issue in mapping:
+        return mapping[issue]
+    matches = {
+        repo_name
+        for pattern, repo_name in mapping.items()
+        if any(token in pattern for token in ('*', '?', '['))
+        and fnmatch.fnmatchcase(issue, pattern)
+    }
+    if len(matches) > 1:
+        raise SystemExit('ambiguous repository scope for ' + issue + ': ' + ', '.join(sorted(matches)))
+    return next(iter(matches)) if matches else None
+
+
 def resolve(document, issue):
-    repo_name = document.get('issue_repos', {}).get(issue)
+    repo_name = resolve_repo_name(document, issue)
     if not repo_name:
         raise SystemExit('no repository scope configured for ' + issue)
     repo = document.get('repos', {}).get(repo_name)

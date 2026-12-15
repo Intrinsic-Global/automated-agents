@@ -11,7 +11,6 @@ import fcntl
 import hashlib
 import json
 import os
-from contextlib import contextmanager
 from pathlib import Path
 import re
 import shlex
@@ -25,6 +24,9 @@ import types
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'scripts'))
+from repo_config import resolve_repo_name
+from symphony_staging_lock import staging_lock as _shared_staging_lock
+from symphony_staging_lock import staging_lock_path as _shared_staging_lock_path
 try:
     import symphony_eligibility as eligibility
 except Exception:  # pragma: no cover - the gate must fail closed if preflight is unavailable
@@ -152,7 +154,7 @@ def resolve_repo(issue):
             'format_command': ['bb', 'fmt'],
             'scopes': SCOPES,
         }
-    repo_name = document['issue_repos'].get(issue)
+    repo_name = resolve_repo_name(document, issue)
     if not repo_name:
         raise RuntimeError('No repository scope configured for ' + issue)
     if repo_name not in document['repos']:
@@ -875,25 +877,555 @@ def staging_receipt(repo, repo_cfg, candidate, base, stack, old, new, mode, vali
     return receipt
 
 
+def _batch_record_from_journal(journal):
+    return {
+        'schema': 'symphony-staging-batch.v1',
+        'batch_id': journal['batch_id'],
+        'repo': journal['repo'],
+        'staging_bookmark': journal['staging_bookmark'],
+        'old_staging_sha': journal['old_staging_sha'],
+        'new_staging_sha': journal['new_staging_sha'],
+        'validated_tree': journal['validated_tree'],
+        'validation': [' '.join(str(part) for part in command)
+                       for command in journal.get('validation') or []],
+        'validation_log': journal['validation_log'],
+        'execution_receipts': journal.get('execution_receipts') or [],
+        'routine_attestation': journal.get('routine_attestation'),
+        'jj_operation_id': journal.get('jj_operation_id'),
+        'candidates': [
+            {
+                'issue': entry['issue'],
+                'candidate_sha': entry['candidate_sha'],
+                'base_sha': entry['base_sha'],
+                'changed_paths': entry['changed_paths'],
+                'qualification_profile': entry.get('qualification_profile'),
+            }
+            for entry in journal['candidates']
+        ],
+        'qualified_at': journal.get('staged_at') or journal.get('prepared_at'),
+    }
+
+
+def _existing_candidate_receipt(journal, entry):
+    """Return a matching already-written receipt, if finalization reached it."""
+    paths = []
+    finalization = entry.get('finalization') or {}
+    if finalization.get('receipt_path'):
+        paths.append(Path(finalization['receipt_path']))
+    state_dir = getattr(eligibility, 'state_dir', None) if eligibility is not None else None
+    if callable(state_dir):
+        paths.append(Path(state_dir()) / 'receipts'
+                     / f"{entry['issue']}-{entry['candidate_sha'][:12]}.json")
+    seen = set()
+    for path in paths:
+        if path in seen:
+            continue
+        seen.add(path)
+        if not path.is_file():
+            continue
+        if path.is_symlink():
+            raise RuntimeError('Staging receipt must not be a symlink: ' + str(path))
+        receipt = json.loads(path.read_text(encoding='utf-8'))
+        if (receipt.get('issue') != entry['issue']
+                or receipt.get('candidate_sha') != entry['candidate_sha']
+                or receipt.get('new_staging_sha') != journal['new_staging_sha']):
+            raise RuntimeError(f"Existing staging receipt does not match {entry['issue']} batch context")
+        receipt['receipt_path'] = str(path)
+        return receipt, path
+    return None, None
+
+
+def _record_staging_once(issue, receipt, repo_cfg):
+    if eligibility is None:
+        return
+    try:
+        state = eligibility.load_state(issue, repo_cfg)
+    except Exception:
+        state = None
+    current = (state or {}).get('staging') or {}
+    if (current.get('candidate_sha') == receipt.get('candidate_sha')
+            and current.get('new_staging_sha') == receipt.get('new_staging_sha')):
+        return
+    eligibility.record_staging(issue, receipt, explicit_config=REPO_CONFIG_PATH)
+
+
+def _read_integration_result(path, entry, new_staging_sha):
+    if not path.is_file():
+        return None
+    if path.is_symlink():
+        raise RuntimeError('Integration result must not be a symlink: ' + str(path))
+    result = json.loads(path.read_text(encoding='utf-8'))
+    if (result.get('issue') != entry['issue']
+            or result.get('candidate_sha') != entry['candidate_sha']
+            or result.get('new_staging_sha') != new_staging_sha):
+        raise RuntimeError(f"Existing integration result does not match {entry['issue']} batch context")
+    return result
+
+
+def _finalize_batch_candidate(journal, entry, repo, repo_cfg):
+    """Finalize one journaled candidate, checkpointing each externally visible step."""
+    issue_id = entry['issue']
+    candidate = entry['candidate_sha']
+    staging = journal['staging_bookmark']
+    new = journal['new_staging_sha']
+    included = jj(repo, 'log', '--no-graph', '-r',
+                  f'({candidate}) & ancestors({staging})', '-T', 'commit_id')
+    if included != candidate:
+        raise RuntimeError(f'{issue_id} candidate is absent from qualified staging history')
+    global ISSUE, PRODUCER
+    ISSUE = issue_id
+    PRODUCER = Path(entry['producer'])
+    finalization = entry.setdefault('finalization', {})
+
+    receipt, receipt_path = _existing_candidate_receipt(journal, entry)
+    receipt_preexisting = receipt is not None
+    if receipt is None:
+        receipt = staging_receipt(
+            repo, repo_cfg, candidate, entry['base_sha'], entry['candidate_commits'],
+            journal['old_staging_sha'], new, 'batch-merge', journal['validated_tree'],
+            Path(journal['validation_log']), journal.get('validation') or [],
+            entry['reviewed_tests'], entry.get('audit') or {'required': False, 'verdict': 'not-run', 'path': None},
+            entry.get('qualification_profile'), journal.get('execution_receipts') or [],
+            journal.get('routine_attestation'),
+        )
+        receipt_path = Path(receipt['receipt_path'])
+    finalization['receipt_path'] = str(receipt_path)
+    finalization['receipt_written'] = True
+    _record_staging_once(issue_id, receipt, repo_cfg)
+    finalization['eligibility_recorded'] = True
+    write_batch_journal(journal)
+
+    result_path = Path(entry['decision_path']).with_name('integration-result.json')
+    result = {
+        'schema': 'symphony-batch-result.v1',
+        'batch_id': journal['batch_id'],
+        'issue': issue_id,
+        'repo': journal['repo'],
+        'candidate_sha': candidate,
+        'base_sha': entry['base_sha'],
+        'old_staging_sha': journal['old_staging_sha'],
+        'new_staging_sha': new,
+        'validated_tree': journal['validated_tree'],
+        'validation': journal.get('validation') or [],
+        'validation_log': journal['validation_log'],
+        'execution_receipts': journal.get('execution_receipts') or [],
+        'routine_attestation': journal.get('routine_attestation'),
+        'batch_record': journal['batch_record'],
+        'receipt_path': str(receipt_path),
+    }
+    existing_result = _read_integration_result(result_path, entry, new)
+    if existing_result:
+        merged = dict(existing_result)
+        merged.update(result)
+        result = merged
+    atomic_write_json(result_path, result)
+    finalization['integration_result'] = str(result_path)
+    write_batch_journal(journal)
+
+    live_issue = linear_issue_for(issue_id)
+    state_name = (live_issue.get('state') or {}).get('name')
+    if state_name == 'Done':
+        finalization['linear_done'] = 'already-done'
+        finalization['linear_comment'] = finalization.get('linear_comment') or 'skipped-done'
+        write_batch_journal(journal)
+        return result
+    if state_name != 'In Review':
+        raise RuntimeError(f'{issue_id} is {state_name}; refusing finalization outside In Review')
+
+    if not finalization.get('children_closed'):
+        closed_children = close_parent_children(live_issue, candidate, new)
+        if closed_children:
+            result['closed_child_issues'] = closed_children
+            atomic_write_json(result_path, result)
+        finalization['children_closed'] = True
+        write_batch_journal(journal)
+
+    if not finalization.get('linear_comment'):
+        if finalization.get('linear_comment_started') or receipt_preexisting:
+            # A receipt written by an earlier attempt means the previous run may
+            # already have commented before crashing. Prefer a missing comment to
+            # a duplicate externally visible one.
+            finalization['linear_comment'] = (
+                'skipped-existing-receipt' if receipt_preexisting else 'skipped-after-crash')
+        else:
+            finalization['linear_comment_started'] = True
+            write_batch_journal(journal)
+            linear_comment(
+                live_issue['id'],
+                f'Batched staging qualification passed. Candidate {candidate} is included in '
+                f'batch {journal["batch_id"]} at {new}. Full validation ran once on the combined '
+                f'tree; log: {journal["validation_log"]}; batch record: {journal["batch_record"]}. '
+                'Integration promotion remains separate.',
+            )
+            finalization['linear_comment'] = 'posted'
+        write_batch_journal(journal)
+
+    if not finalization.get('linear_done'):
+        states = live_issue['team']['states']['nodes']
+        done = [state['id'] for state in states if state['name'] == 'Done']
+        if len(done) != 1:
+            raise RuntimeError(f'Could not identify unique Done state for {issue_id}')
+        update = graphql(
+            '''mutation($id:String!,$input:IssueUpdateInput!){issueUpdate(id:$id,input:$input){success issue{state{name}}}}''',
+            {'id': live_issue['id'], 'input': {'stateId': done[0]}})
+        if not update['issueUpdate']['success'] or update['issueUpdate']['issue']['state']['name'] != 'Done':
+            raise RuntimeError(f'Linear did not confirm {issue_id} Done after staging')
+        finalization['linear_done'] = True
+        write_batch_journal(journal)
+    return result
+
+
+def _resume_journal_locked(journal, repo, repo_cfg, pending, allow_rerun):
+    """Resolve one incomplete journal without ever moving the bookmark twice."""
+    if journal.get('repo') != repo_cfg.get('name'):
+        raise RuntimeError('Batch journal repository does not match configuration')
+    if journal.get('staging_bookmark') != repo_cfg.get('staging_bookmark'):
+        raise RuntimeError('Batch journal staging bookmark does not match configuration')
+    candidates = journal.get('candidates')
+    if not isinstance(candidates, list) or not candidates:
+        raise RuntimeError('Batch journal has no candidates')
+    journal_pairs = _journal_candidate_pairs(journal)
+    journal_pending = [record for record in pending
+                       if record.get('issue') in _journal_issues(journal)]
+    pending_pairs = {(record.get('issue'), record.get('candidate_sha')) for record in journal_pending}
+
+    state = journal.get('state')
+    if state == 'completed':
+        _archive_journal_pending(journal['repo'], journal, pending)
+        return {'status': 'completed', 'batch_id': journal['batch_id'],
+                'issues': sorted(_journal_issues(journal))}
+    if state not in {'prepared', 'staged', 'finalizing'}:
+        raise RuntimeError('Cannot resume batch journal in state ' + str(state))
+
+    old = journal.get('old_staging_sha')
+    new = journal.get('new_staging_sha')
+    if not RE_SHA.fullmatch(str(old or '')) or not RE_SHA.fullmatch(str(new or '')) or old == new:
+        raise RuntimeError('Batch journal has invalid staging tips')
+    staging = journal['staging_bookmark']
+    current = jj_commit(repo, staging)
+    if current == old:
+        finalization_started = any(
+            (entry.get('finalization') or {}) for entry in candidates)
+        if state == 'prepared' or not finalization_started:
+            if allow_rerun:
+                if pending_pairs and pending_pairs != journal_pairs:
+                    # A newer candidate may have replaced this batch's pending
+                    # record. Retire the old record; leave the newer one alone.
+                    _archive_journal_pending(journal['repo'], journal, pending)
+                _abandon_batch_journal(journal, 'staging-remained-at-old-tip')
+                return {'status': 'rerun', 'batch_id': journal['batch_id'],
+                        'issues': sorted(_journal_issues(journal))}
+            return {'status': 'rerun-needed', 'batch_id': journal['batch_id'],
+                    'issues': sorted(_journal_issues(journal))}
+        raise RuntimeError(
+            f"Batch journal {journal['batch_id']} says staging advanced but {staging} is still at the old tip")
+
+    if current != new:
+        included = jj(repo, 'log', '--no-graph', '-r',
+                      f'({new}) & ancestors({staging})', '-T', 'commit_id')
+        if included != new:
+            raise RuntimeError(
+                f"Qualified batch {journal['batch_id']} is neither the staging tip nor its ancestor; holding fail-closed")
+    for entry in candidates:
+        candidate = entry['candidate_sha']
+        if jj(repo, 'log', '--no-graph', '-r',
+              f'({candidate}) & ancestors({staging})', '-T', 'commit_id') != candidate:
+            raise RuntimeError(f"{entry['issue']} candidate is absent from qualified staging history")
+
+    if state == 'prepared':
+        # The bookmark may have moved before a post-move signature check
+        # failed. Re-run that verification before any finalization, otherwise a
+        # crash could turn an unverified staging result into an accepted one.
+        if journal.get('routine_attestation'):
+            signing = _routine_signing_config()
+            first = candidates[0]
+            _verify_routine_stage(
+                signing, repo, first['issue'], first['candidate_sha'], staging,
+                journal['routine_attestation'],
+            )
+        journal['state'] = 'staged'
+        journal['staged_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        write_batch_journal(journal)
+    journal['state'] = 'finalizing'
+    write_batch_journal(journal)
+
+    default_record = STAGE_ROOT / 'batch-records' / journal['repo'] / f"{journal['batch_id']}.json"
+    journal['batch_record'] = str(journal.get('batch_record') or default_record)
+    atomic_write_json(Path(journal['batch_record']), _batch_record_from_journal(journal))
+
+    for entry in candidates:
+        _finalize_batch_candidate(journal, entry, repo, repo_cfg)
+
+    journal['state'] = 'completed'
+    journal['completed_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    write_batch_journal(journal)
+    _archive_journal_pending(journal['repo'], journal, pending)
+    return {'status': 'finalized', 'batch_id': journal['batch_id'],
+            'issues': sorted(_journal_issues(journal))}
+
+
+def _resume_incomplete_batches_locked(repo_name, repo_cfg, repo, staging, pending, selected_issues,
+                                      allow_rerun, selected_candidates=None, include_completed=False):
+    journals = load_batch_journals(repo_name, staging=staging, include_completed=include_completed)
+    journals = [journal for journal in journals if journal.get('state') != 'abandoned']
+    if selected_issues is not None:
+        selected = set(selected_issues)
+        journals = [journal for journal in journals if _journal_issues(journal) == selected]
+    if selected_candidates is not None:
+        candidates = set(selected_candidates)
+        journals = [journal for journal in journals
+                    if _journal_candidate_pairs(journal) == candidates]
+    if len(journals) > 1:
+        incomplete = [journal for journal in journals if journal.get('state') != 'completed']
+        if incomplete:
+            journals = incomplete
+        elif include_completed:
+            journals = [max(journals, key=lambda journal: (
+                str(journal.get('prepared_at') or ''), str(journal.get('updated_at') or '')))]
+        if len(journals) > 1:
+            raise RuntimeError('Multiple incomplete batch journals match the selected issues')
+    if not journals:
+        return {'status': 'none', 'finalized_issues': [], 'completed_issues': [],
+                'rerun_issues': [], 'batch_ids': []}
+
+    results = [
+        _resume_journal_locked(journal, repo, repo_cfg, pending, allow_rerun)
+        for journal in journals
+    ]
+    finalized = [issue for result in results if result['status'] == 'finalized'
+                 for issue in result['issues']]
+    completed = [issue for result in results if result['status'] == 'completed'
+                 for issue in result['issues']]
+    rerun = [issue for result in results if result['status'] in {'rerun', 'rerun-needed'}
+             for issue in result['issues']]
+    if finalized:
+        status = 'finalized'
+    elif completed:
+        status = 'completed'
+    elif any(result['status'] == 'rerun' for result in results):
+        status = 'rerun'
+    elif rerun:
+        status = 'rerun-needed'
+    else:
+        status = 'none'
+    return {
+        'status': status,
+        'finalized_issues': finalized,
+        'completed_issues': completed,
+        'rerun_issues': rerun,
+        'batch_ids': [result['batch_id'] for result in results],
+        'results': results,
+    }
+
+
+def resume_incomplete_batches_for_config(repo_name, repo_cfg, selected_issues=None,
+                                         allow_rerun=False, selected_candidates=None,
+                                         include_completed=False):
+    """Startup recovery using the caller's already-resolved repository config."""
+    if not batch_journal_dir(repo_name).is_dir():
+        return {'status': 'none', 'finalized_issues': [], 'completed_issues': [],
+                'rerun_issues': [], 'batch_ids': []}
+    repo = Path(repo_cfg['jj_repo']).expanduser().resolve()
+    staging = repo_cfg['staging_bookmark']
+    pending = _pending_identities(repo_name)
+    with staging_lock(repo_name, staging):
+        return _resume_incomplete_batches_locked(
+            repo_name, repo_cfg, repo, staging, pending, selected_issues, allow_rerun,
+            selected_candidates=selected_candidates, include_completed=include_completed)
+
+
+def resume_incomplete_batches(repo_name, selected_issues=None, allow_rerun=True):
+    """Startup recovery: finish journaled batches without re-advancing staging."""
+    if not batch_journal_dir(repo_name).is_dir():
+        return {'status': 'none', 'finalized_issues': [], 'completed_issues': [],
+                'rerun_issues': [], 'batch_ids': []}
+    document = load_repo_config()
+    if not document or repo_name not in document.get('repos', {}):
+        raise RuntimeError('Unknown configured repository: ' + repo_name)
+    repo_cfg = dict(document['repos'][repo_name])
+    repo_cfg['name'] = repo_name
+    repo_cfg['scopes'] = repo_cfg.get('issues', {})
+    result = resume_incomplete_batches_for_config(
+        repo_name, repo_cfg, selected_issues, allow_rerun=allow_rerun)
+    if allow_rerun and result['status'] == 'rerun':
+        issues = result['rerun_issues'] or sorted(selected_issues or [])
+        if issues:
+            qualify_pending(repo_name, issues)
+            result = dict(result, status='rerun-completed')
+    return result
+
+
 def pending_dir(repo_name):
     return STAGE_ROOT / 'pending' / repo_name
 
 
+def pending_candidate_path(record):
+    return pending_dir(record['repo']) / f"{record['issue']}-{record['candidate_sha']}.json"
+
+
+def batch_journal_dir(repo_name):
+    return STAGE_ROOT / 'batch-journals' / repo_name
+
+
+def batch_journal_path(repo_name, batch_id):
+    return batch_journal_dir(repo_name) / f'{batch_id}.json'
+
+
+def _fsync_directory(path):
+    descriptor = os.open(str(path), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def atomic_write_json(path, document):
+    """Atomically replace a JSON file and fsync both the file and its directory."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
+            stream.write(json.dumps(document, indent=2) + '\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        _fsync_directory(path.parent)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+    return path
+
+
+def write_batch_journal(journal):
+    if journal.get('schema') != 'symphony-staging-batch-journal.v1':
+        raise RuntimeError('Invalid batch journal schema')
+    batch_id = str(journal.get('batch_id') or '')
+    repo_name = str(journal.get('repo') or '')
+    for value in (batch_id, repo_name):
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+', value) or value in {'.', '..'}:
+            raise RuntimeError('Invalid batch journal identity')
+    journal['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    return atomic_write_json(batch_journal_path(repo_name, batch_id), journal)
+
+
+def _abandon_batch_journal(journal, reason):
+    journal['state'] = 'abandoned'
+    journal['abandoned_reason'] = reason
+    journal['abandoned_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    journal['updated_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    directory = batch_journal_dir(journal['repo']) / 'abandoned'
+    atomic_write_json(directory / f"{journal['batch_id']}.json", journal)
+    try:
+        os.unlink(batch_journal_path(journal['repo'], journal['batch_id']))
+    except FileNotFoundError:
+        pass
+    _fsync_directory(batch_journal_dir(journal['repo']))
+
+
+def load_batch_journals(repo_name, staging=None, include_completed=False):
+    directory = batch_journal_dir(repo_name)
+    if not directory.is_dir():
+        return []
+    journals = []
+    for path in sorted(directory.glob('*.json')):
+        if path.is_symlink():
+            raise RuntimeError('Batch journal must not be a symlink: ' + str(path))
+        journal = json.loads(path.read_text(encoding='utf-8'))
+        if journal.get('schema') != 'symphony-staging-batch-journal.v1' or journal.get('repo') != repo_name:
+            raise RuntimeError('Invalid batch journal: ' + str(path))
+        batch_id = str(journal.get('batch_id') or '')
+        if (not re.fullmatch(r'[A-Za-z0-9_.-]+', batch_id) or batch_id in {'.', '..'}
+                or path.name != f'{batch_id}.json'):
+            raise RuntimeError('Invalid batch journal identity: ' + str(path))
+        if staging is not None and journal.get('staging_bookmark') != staging:
+            continue
+        state = journal.get('state')
+        if state not in {'prepared', 'staged', 'finalizing', 'completed', 'abandoned'}:
+            raise RuntimeError('Invalid batch journal state in ' + str(path))
+        if not include_completed and state in {'completed', 'abandoned'}:
+            continue
+        journals.append(journal)
+    return journals
+
+
+def _journal_issues(journal):
+    issues = set()
+    for entry in journal.get('candidates') or []:
+        issue = entry.get('issue')
+        if not re.fullmatch(r'[A-Z][A-Z0-9]*-[0-9]+', str(issue or '')):
+            raise RuntimeError('Batch journal has an invalid candidate issue')
+        issues.add(issue)
+    if not issues:
+        raise RuntimeError('Batch journal has no candidates')
+    return issues
+
+
+def _journal_candidate_pairs(journal):
+    pairs = set()
+    for entry in journal.get('candidates') or []:
+        issue = entry.get('issue')
+        candidate = entry.get('candidate_sha')
+        if not re.fullmatch(r'[A-Z][A-Z0-9]*-[0-9]+', str(issue or '')) or not RE_SHA.fullmatch(str(candidate or '')):
+            raise RuntimeError('Batch journal has an invalid candidate identity')
+        pairs.add((issue, candidate))
+    if not pairs:
+        raise RuntimeError('Batch journal has no candidates')
+    return pairs
+
+
+def _pending_identities(repo_name):
+    directory = pending_dir(repo_name)
+    if not directory.is_dir():
+        return []
+    identities = []
+    for path in sorted(directory.glob('*.json')):
+        if path.is_symlink():
+            raise RuntimeError('Pending staging record must not be a symlink: ' + str(path))
+        record = json.loads(path.read_text(encoding='utf-8'))
+        if record.get('schema') != 'symphony-pending-stage.v1' or record.get('repo') != repo_name:
+            raise RuntimeError('Invalid pending staging record: ' + str(path))
+        identities.append({
+            'issue': record.get('issue'),
+            'candidate_sha': record.get('candidate_sha'),
+            'path': path,
+        })
+    return identities
+
+
+def _archive_pending_paths(repo_name, batch_id, paths):
+    archive = STAGE_ROOT / 'completed-pending' / repo_name / batch_id
+    moved = []
+    for path in paths:
+        path = Path(path)
+        if not path.is_file() and not path.is_symlink():
+            continue
+        archive.mkdir(parents=True, exist_ok=True)
+        os.replace(path, archive / path.name)
+        moved.append(str(path))
+    if moved:
+        _fsync_directory(archive)
+    return moved
+
+
+def _archive_journal_pending(repo_name, journal, pending=None):
+    journal_pairs = _journal_candidate_pairs(journal)
+    pending = _pending_identities(repo_name) if pending is None else pending
+    paths = [record['path'] for record in pending
+             if (record.get('issue'), record.get('candidate_sha')) in journal_pairs]
+    return _archive_pending_paths(repo_name, journal['batch_id'], paths)
+
+
 def staging_lock_path(repo_name, staging):
-    lock_name = 'agent-' + re.sub(r'[^a-z0-9]+', '-', (repo_name + '-' + staging).lower()) + '.lock'
-    STAGE_ROOT.mkdir(parents=True, exist_ok=True)
-    return STAGE_ROOT / lock_name
+    return _shared_staging_lock_path(STAGE_ROOT, repo_name, staging)
 
 
-@contextmanager
 def staging_lock(repo_name, staging, held_lock=None):
-    """Hold the lane lock, or reuse the caller's already-held descriptor."""
-    if held_lock is not None:
-        yield held_lock
-        return
-    with open(staging_lock_path(repo_name, staging), 'a+', encoding='utf-8') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield lock
+    return _shared_staging_lock(STAGE_ROOT, repo_name, staging, held_lock)
 
 
 def linear_issue_for(identifier):
@@ -909,14 +1441,20 @@ def linear_issue_for(identifier):
 def write_pending_candidate(record):
     directory = pending_dir(record['repo'])
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{record['issue']}-{record['candidate_sha']}.json"
+    path = pending_candidate_path(record)
+    if path.is_symlink():
+        raise RuntimeError(f'Pending candidate record must not be a symlink: {path}')
     if path.exists():
+        existing = json.loads(path.read_text(encoding='utf-8'))
+        stable = (
+            'schema', 'issue', 'repo', 'decision_path', 'review_decision_sha256',
+            'candidate_sha', 'base_sha', 'bookmark', 'producer', 'changed_paths',
+            'qualification_profile', 'candidate_commits', 'reviewed_tests',
+        )
+        if all(existing.get(key) == record.get(key) for key in stable):
+            return path
         raise RuntimeError(f'Pending candidate record already exists; inspect it before retrying: {path}')
-    temp = path.with_suffix('.json.tmp')
-    temp.write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
-    with temp.open('rb') as stream:
-        os.fsync(stream.fileno())
-    os.replace(temp, path)
+    atomic_write_json(path, record)
     return path
 
 
@@ -950,7 +1488,47 @@ def qualify_pending(repo_name, selected_issues, automatic=False, held_lock=None)
     document = load_repo_config()
     if not document or repo_name not in document.get('repos', {}):
         raise RuntimeError('Unknown configured repository: ' + repo_name)
+    repo_doc = document['repos'][repo_name]
+    cfg = dict(repo_doc)
+    cfg['name'] = repo_name
+    cfg['scopes'] = cfg.get('issues', {})
+    repo = Path(cfg['jj_repo']).expanduser().resolve()
+    staging = cfg['staging_bookmark']
     directory = pending_dir(repo_name)
+    selected = set(selected_issues)
+    STAGE_ROOT.mkdir(parents=True, exist_ok=True)
+    rerun_batch_ids = []
+    if batch_journal_dir(repo_name).is_dir():
+        with staging_lock(repo_name, staging, held_lock):
+            # Recover journaled batches before relying on pending records: the
+            # journal carries the full finalization context.
+            pending_identities = _pending_identities(repo_name)
+            selected_identities = [
+                record for record in pending_identities if record.get('issue') in selected]
+            complete_candidate_set = (
+                len(selected_identities) == len(selected)
+                and all(RE_SHA.fullmatch(str(record.get('candidate_sha') or ''))
+                        for record in selected_identities)
+            )
+            selected_candidates = (
+                {(record['issue'], record['candidate_sha']) for record in selected_identities}
+                if complete_candidate_set else None
+            )
+            resume = _resume_incomplete_batches_locked(
+                repo_name, cfg, repo, staging, pending_identities,
+                selected_issues, allow_rerun=True,
+                selected_candidates=selected_candidates,
+                include_completed=True)
+            if resume['status'] in {'finalized', 'completed'}:
+                print(json.dumps({
+                    'status': 'qualified',
+                    'repo': repo_name,
+                    'batch_ids': resume['batch_ids'],
+                    'issues': resume['finalized_issues'] or resume['completed_issues'],
+                    'resumed': True,
+                }, indent=2))
+                return
+            rerun_batch_ids = resume['batch_ids'] if resume['status'] == 'rerun' else []
     if not directory.is_dir():
         raise RuntimeError('No pending staging candidates for ' + repo_name)
     pending = []
@@ -1044,13 +1622,6 @@ def qualify_pending(repo_name, selected_issues, automatic=False, held_lock=None)
     if routine_source_mode and len(pending) != 1:
         raise RuntimeError('Signed routine-source staging admits one exact reviewed candidate at a time')
     signing = _routine_signing_config() if routine_source_mode else None
-
-    cfg = dict(document['repos'][repo_name])
-    cfg['name'] = repo_name
-    cfg['scopes'] = cfg.get('issues', {})
-    repo = Path(cfg['jj_repo']).expanduser().resolve()
-    staging = cfg['staging_bookmark']
-    STAGE_ROOT.mkdir(parents=True, exist_ok=True)
     with staging_lock(repo_name, staging, held_lock):
         if any(not record['path'].is_file() for record in pending):
             raise RuntimeError('Pending queue changed while waiting for the staging lock; inspect and retry')
@@ -1095,7 +1666,12 @@ def qualify_pending(repo_name, selected_issues, automatic=False, held_lock=None)
         target = STAGE_ROOT / 'batches' / repo_name / batch_id
         workspace_name = f'symphony-stage-batch-{repo_name}-{batch_id}'
         if target.exists():
-            raise RuntimeError(f'Existing batch workspace; preserve and inspect: {target}')
+            if batch_id not in rerun_batch_ids:
+                raise RuntimeError(f'Existing batch workspace; preserve and inspect: {target}')
+            archived = target.with_name(target.name + f'.stale-{time.time_ns()}')
+            target.rename(archived)
+            run(['jj', '--ignore-working-copy', '-R', str(repo),
+                 'workspace', 'forget', workspace_name], check=False)
         args = ['jj', '--at-operation', '@', '-R', str(repo), 'workspace', 'add', '--name', workspace_name]
         for revision in [staging, *revisions]:
             args.extend(['--revision', revision])
@@ -1161,6 +1737,46 @@ def qualify_pending(repo_name, selected_issues, automatic=False, held_lock=None)
                 repo, cfg, pending[0], old, before, execution_receipts, signing, run_dir)
             _verify_routine_stage(signing, repo, pending[0]['issue'], pending[0]['candidate_sha'],
                                   before, routine_attestation)
+        batch_record_dir = STAGE_ROOT / 'batch-records' / repo_name
+        batch_record_path = batch_record_dir / f'{batch_id}.json'
+        journal_candidates = []
+        for record, revision, audit in zip(pending, revisions, audits, strict=True):
+            journal_candidates.append({
+                'issue': record['issue'],
+                'candidate_sha': record['candidate_sha'],
+                'base_sha': record['base_sha'],
+                'changed_paths': record['changed_paths'],
+                'candidate_commits': record['candidate_commits'],
+                'reviewed_tests': record['reviewed_tests'],
+                'decision_path': str(record['decision_path']),
+                'review_decision_sha256': record.get('review_decision_sha256'),
+                'producer': str(record['producer']),
+                'revision': revision,
+                'qualification_profile': (
+                    record.get('_resolved_qualification_profile')
+                    or record.get('qualification_profile')),
+                'audit': audit,
+                'finalization': {},
+            })
+        journal = {
+            'schema': 'symphony-staging-batch-journal.v1',
+            'batch_id': batch_id,
+            'repo': repo_name,
+            'staging_bookmark': staging,
+            'state': 'prepared',
+            'old_staging_sha': old,
+            'new_staging_sha': before,
+            'validated_tree': validated_tree,
+            'validation': validation,
+            'validation_log': str(log_path),
+            'execution_receipts': execution_receipts,
+            'routine_attestation': routine_attestation,
+            'batch_record': str(batch_record_path),
+            'candidates': journal_candidates,
+            'workspace': str(target),
+            'prepared_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        }
+        write_batch_journal(journal)
         jj(target, 'bookmark', 'set', '--revision', '@', staging, log=log_path)
         new = jj_commit(repo, staging)
         if new != before:
@@ -1168,81 +1784,20 @@ def qualify_pending(repo_name, selected_issues, automatic=False, held_lock=None)
         if routine_source_mode:
             _verify_routine_stage(signing, repo, pending[0]['issue'], pending[0]['candidate_sha'],
                                   staging, routine_attestation)
-        batch_record = {
-            'schema': 'symphony-staging-batch.v1',
-            'batch_id': batch_id,
-            'repo': repo_name,
-            'staging_bookmark': staging,
-            'old_staging_sha': old,
-            'new_staging_sha': new,
-            'validated_tree': validated_tree,
-            'validation': [' '.join(str(x) for x in command) for command in validation],
-            'validation_log': str(log_path),
-            'execution_receipts': execution_receipts,
-            'routine_attestation': routine_attestation,
-            'jj_operation_id': jj_op_id(repo),
-            'candidates': [
-                {'issue': record['issue'], 'candidate_sha': record['candidate_sha'],
-                 'base_sha': record['base_sha'], 'changed_paths': record['changed_paths'],
-                 'qualification_profile': record.get('qualification_profile')}
-                for record in pending
-            ],
-            'qualified_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-        }
-        batch_record_dir = STAGE_ROOT / 'batch-records' / repo_name
-        batch_record_dir.mkdir(parents=True, exist_ok=True)
-        batch_record_path = batch_record_dir / f'{batch_id}.json'
-        batch_record_temp = batch_record_path.with_suffix('.json.tmp')
-        batch_record_temp.write_text(json.dumps(batch_record, indent=2) + '\n', encoding='utf-8')
-        with batch_record_temp.open('rb') as stream:
-            os.fsync(stream.fileno())
-        os.replace(batch_record_temp, batch_record_path)
-
-        for record, revision, audit in zip(pending, revisions, audits, strict=True):
-            issue_id = record['issue']
-            if jj(repo, 'log', '--no-graph', '-r', f'({revision}) & ancestors({staging})', '-T', 'commit_id') != record['candidate_sha']:
-                raise RuntimeError(f'{issue_id} candidate is absent from qualified staging history')
-            global ISSUE, PRODUCER
-            ISSUE = issue_id
-            PRODUCER = Path(record['producer'])
-            receipt = staging_receipt(
-                repo, cfg, record['candidate_sha'], record['base_sha'], record['candidate_commits'],
-                old, new, 'batch-merge', validated_tree, log_path, validation,
-                record['reviewed_tests'], audit,
-                record.get('_resolved_qualification_profile') or record.get('qualification_profile'),
-                execution_receipts, routine_attestation,
-            )
-            if eligibility is not None:
-                eligibility.record_staging(issue_id, receipt, explicit_config=REPO_CONFIG_PATH)
-            result = {
-                'schema': 'symphony-batch-result.v1', 'batch_id': batch_id, 'issue': issue_id,
-                'repo': repo_name, 'candidate_sha': record['candidate_sha'], 'base_sha': record['base_sha'],
-                'old_staging_sha': old, 'new_staging_sha': new, 'validated_tree': validated_tree,
-                'validation': validation, 'validation_log': str(log_path),
-                'execution_receipts': execution_receipts,
-                'routine_attestation': routine_attestation,
-                'batch_record': str(batch_record_path), 'receipt_path': receipt['receipt_path'],
-            }
-            decision = Path(record['decision_path'])
-            decision.with_name('integration-result.json').write_text(json.dumps(result, indent=2) + '\n')
-            live_issue = linear_issue_for(issue_id)
-            states = live_issue['team']['states']['nodes']
-            done = [state['id'] for state in states if state['name'] == 'Done']
-            if len(done) != 1:
-                raise RuntimeError(f'Could not identify unique Done state for {issue_id}')
-            closed_children = close_parent_children(live_issue, record['candidate_sha'], new)
-            if closed_children:
-                result['closed_child_issues'] = closed_children
-                decision.with_name('integration-result.json').write_text(json.dumps(result, indent=2) + '\n')
-            linear_comment(live_issue['id'], f'Batched staging qualification passed. Candidate {record["candidate_sha"]} is included in batch {batch_id} at {new}. Full validation ran once on the combined tree; log: {log_path}; batch record: {batch_record_path}. Integration promotion remains separate.')
-            update = graphql('''mutation($id:String!,$input:IssueUpdateInput!){issueUpdate(id:$id,input:$input){success issue{state{name}}}}''',
-                             {'id': live_issue['id'], 'input': {'stateId': done[0]}})
-            if not update['issueUpdate']['success'] or update['issueUpdate']['issue']['state']['name'] != 'Done':
-                raise RuntimeError(f'Linear did not confirm {issue_id} Done after staging')
-        archive = STAGE_ROOT / 'completed-pending' / repo_name / batch_id
-        archive.mkdir(parents=True, exist_ok=True)
-        for record in pending:
-            os.replace(record['path'], archive / record['path'].name)
+        journal['state'] = 'staged'
+        journal['new_staging_sha'] = new
+        journal['staged_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        journal['jj_operation_id'] = jj_op_id(repo)
+        write_batch_journal(journal)
+        atomic_write_json(batch_record_path, _batch_record_from_journal(journal))
+        journal['state'] = 'finalizing'
+        write_batch_journal(journal)
+        for entry in journal['candidates']:
+            _finalize_batch_candidate(journal, entry, repo, cfg)
+        journal['state'] = 'completed'
+        journal['completed_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        write_batch_journal(journal)
+        _archive_journal_pending(repo_name, journal, pending)
         print(json.dumps({'status': 'qualified', 'repo': repo_name, 'batch_id': batch_id,
                           'issues': [record['issue'] for record in pending], 'old_staging_sha': old,
                           'new_staging_sha': new, 'validation_log': str(log_path)}, indent=2))
@@ -1273,6 +1828,22 @@ def process(decision_path, dry_run=False, manual_apply=False, local=False):
     candidate, base = document['candidate_sha'], document['base_sha']
     if not RE_SHA.fullmatch(candidate) or not RE_SHA.fullmatch(base) or candidate == base:
         raise RuntimeError('Missing/invalid candidate and base SHA')
+    if not local:
+        resume = resume_incomplete_batches_for_config(
+            repo_cfg['name'], repo_cfg, [ISSUE],
+            selected_candidates={(ISSUE, candidate)}, include_completed=True)
+        if ISSUE in resume['finalized_issues'] or ISSUE in resume['completed_issues']:
+            result_path = decision_path.with_name('integration-result.json')
+            if result_path.is_file():
+                print(result_path.read_text(encoding='utf-8'), end='')
+            else:
+                print(json.dumps({
+                    'status': 'resumed',
+                    'issue': ISSUE,
+                    'repo': repo_cfg['name'],
+                    'batch_ids': resume['batch_ids'],
+                }, indent=2))
+            return
     if not isinstance(document['reviewed_tests'], list) or not document['reviewed_tests'] or not all(isinstance(s,str) and len(s)>5 for s in document['reviewed_tests']):
         raise RuntimeError('Missing independent test record')
     if not isinstance(document['finding'],str) or len(document['finding']) < 25:
@@ -1322,7 +1893,7 @@ def process(decision_path, dry_run=False, manual_apply=False, local=False):
             issue = linear_issue()
             if issue['state']['name'] != 'In Review':
                 raise RuntimeError('Linear issue is no longer In Review')
-            if not dry_run:
+            if not dry_run and not automatic_enabled:
                 claimed = claim_review(issue)
                 if not claimed and not manual_apply:
                     return
@@ -1422,13 +1993,41 @@ def process(decision_path, dry_run=False, manual_apply=False, local=False):
                     'fast_validation': [],
                     'fast_validation_log': None,
                 }
-                pending_path = write_pending_candidate(pending_record)
+                pending_path = pending_candidate_path(pending_record)
+                pending_preexisting = pending_path.exists()
+                if pending_preexisting:
+                    if pending_path.is_symlink() or not pending_path.is_file():
+                        raise RuntimeError(f'Pending candidate record is unsafe: {pending_path}')
+                    existing_pending = json.loads(pending_path.read_text(encoding='utf-8'))
+                    expected = {
+                        'issue': ISSUE,
+                        'candidate_sha': candidate,
+                        'base_sha': base,
+                        'review_decision_sha256': pending_record['review_decision_sha256'],
+                        'decision_path': str(decision_path),
+                    }
+                    if any(existing_pending.get(key) != value for key, value in expected.items()):
+                        raise RuntimeError(
+                            f'Existing pending candidate does not match the approved decision: {pending_path}')
+                else:
+                    pending_path = write_pending_candidate(pending_record)
+                # The durable pending/resume record is written before the
+                # review label is removed. A crash after this point is
+                # recoverable through --qualify-pending or startup resume.
+                claimed = claim_review(issue)
+                if not claimed and not manual_apply and not pending_preexisting:
+                    print('Review already claimed; pending record retained for resume')
+                    return
+                if not claimed:
+                    print('Resuming the previously claimed pending candidate')
                 if auto_qualify:
-                    linear_comment(issue['id'], f'Independent review accepted exact candidate {candidate}. It is queued for isolated candidate checks, signed routine staging, full validation, and the staging audit; no staging bookmark has moved yet.')
+                    if not pending_preexisting:
+                        linear_comment(issue['id'], f'Independent review accepted exact candidate {candidate}. It is queued for isolated candidate checks, signed routine staging, full validation, and the staging audit; no staging bookmark has moved yet.')
                     qualify_pending(repo_cfg['name'], [ISSUE], automatic=True, held_lock=lock)
                 else:
                     reason = 'the pinned profile does not permit automatic staging'
-                    linear_comment(issue['id'], f'Review approved and queued for operator-selected batch qualification because {reason}. Candidate {candidate} has not advanced {staging} and has no accepted staging receipt. Pending record: {pending_path}.')
+                    if not pending_preexisting:
+                        linear_comment(issue['id'], f'Review approved and queued for operator-selected batch qualification because {reason}. Candidate {candidate} has not advanced {staging} and has no accepted staging receipt. Pending record: {pending_path}.')
                     print(json.dumps({'status': 'pending-full-qualification', 'issue': ISSUE,
                                       'repo': repo_cfg['name'], 'candidate_sha': candidate,
                                       'staging_tip': old, 'pending_record': str(pending_path)}, indent=2))
@@ -1520,7 +2119,7 @@ def process(decision_path, dry_run=False, manual_apply=False, local=False):
             report['jj_operation_id'] = receipt.get('jj_operation_id')
             if eligibility is not None:
                 eligibility.record_staging(ISSUE, receipt, explicit_config=REPO_CONFIG_PATH)
-        decision_path.with_name('integration-result.json').write_text(json.dumps(report,indent=2)+'\n')
+        atomic_write_json(decision_path.with_name('integration-result.json'), report)
         if local:
             print(json.dumps(report,indent=2))
             return
@@ -1534,7 +2133,7 @@ def process(decision_path, dry_run=False, manual_apply=False, local=False):
         closed_children = close_parent_children(issue, candidate, new)
         if closed_children:
             report['closed_child_issues'] = closed_children
-            decision_path.with_name('integration-result.json').write_text(json.dumps(report,indent=2)+'\n')
+            atomic_write_json(decision_path.with_name('integration-result.json'), report)
         linear_comment(issue['id'], f'**Independent review + JJ integration passed.** Repository `{repo_cfg["name"]}`; mode `{mode}`; reviewed stack `{len(stack)}` commit(s) ending `{candidate}` (base `{base}`) preserved in local `{staging}` tip `{new}` (previous `{old}`). Integration validation: ' + ', '.join(' '.join(str(x) for x in c) for c in validation) + f' passed. Full local log: `{stage_log}`. No GitHub main merge or chain deployment.')
         result = graphql('''mutation($id:String!,$input:IssueUpdateInput!){issueUpdate(id:$id,input:$input){success issue{state{name}}}}''',
             {'id':issue['id'],'input':{'stateId':done[0]}})

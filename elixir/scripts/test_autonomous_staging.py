@@ -137,7 +137,7 @@ class AutomaticStagingTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256(Path(receipt['ref']).read_bytes()).hexdigest(), receipt['sha256'])
             self.assertEqual('passed', receipt['status'])
 
-    def _exercise_auto_process(self, profile):
+    def _exercise_auto_process(self, profile, order=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             issue = 'PRO-1'
@@ -196,6 +196,18 @@ class AutomaticStagingTests(unittest.TestCase):
                 return candidate
 
             stage_root = root / 'staging-integrations'
+            original_pending_write = gate.write_pending_candidate
+
+            def tracked_pending_write(record):
+                if order is not None:
+                    order.append('pending')
+                return original_pending_write(record)
+
+            def tracked_claim(_issue):
+                if order is not None:
+                    order.append('claim')
+                return True
+
             with patch.object(gate, 'STAGE_ROOT', stage_root), \
                     patch.object(gate, 'REPO_CONFIG_PATH', str(root / 'symphony-repos.json')), \
                     patch.object(gate, 'resolve_repo', return_value=config), \
@@ -204,7 +216,8 @@ class AutomaticStagingTests(unittest.TestCase):
                     patch.object(gate, 'run', side_effect=fake_run) as run_mock, \
                     patch.object(gate, 'jj', side_effect=fake_jj), \
                     patch.object(gate, 'linear_issue', return_value={'id': 'linear-id', 'state': {'name': 'In Review'}}), \
-                    patch.object(gate, 'claim_review', return_value=True), \
+                    patch.object(gate, 'write_pending_candidate', side_effect=tracked_pending_write), \
+                    patch.object(gate, 'claim_review', side_effect=tracked_claim), \
                     patch.object(gate, 'linear_comment'), \
                     patch.object(gate, 'stage_eligibility', return_value={'status': 'eligible'}), \
                     patch.object(gate, 'jj_commit', side_effect=fake_jj_commit), \
@@ -217,6 +230,14 @@ class AutomaticStagingTests(unittest.TestCase):
             self.assertEqual(profile, record['qualification_profile'])
             self.assertFalse(any('bb' in call.args[0] for call in run_mock.call_args_list))
             return qualify_mock
+
+    def test_automatic_process_persists_pending_before_claiming_review(self):
+        order = []
+        self._exercise_auto_process({
+            'profile_id': 'routine-source',
+            'automated_source_staging': True,
+        }, order=order)
+        self.assertEqual(['pending', 'claim'], order)
 
     def test_automatic_process_queues_before_isolated_qualification(self):
         qualify = self._exercise_auto_process({
@@ -277,6 +298,413 @@ class AutomaticStagingTests(unittest.TestCase):
         with patch.dict(os.environ, {'PRF_DEV_ROUTINE_SIGNING_ENABLED': '0'}, clear=False):
             with self.assertRaisesRegex(RuntimeError, 'requires PRF_DEV_ROUTINE_SIGNING_ENABLED=1'):
                 gate._routine_signing_config()
+
+    def _journal_fixture(self, root, state='finalizing', issue='PRO-1',
+                         candidate='a' * 40, base='b' * 40,
+                         old='1' * 40, new='c' * 40):
+        decision_dir = root / 'reviewer' / issue
+        decision_dir.mkdir(parents=True, exist_ok=True)
+        decision = decision_dir / 'review-decision.json'
+        decision.write_text('{}')
+        entry = {
+            'issue': issue,
+            'candidate_sha': candidate,
+            'base_sha': base,
+            'changed_paths': ['src/example.clj'],
+            'candidate_commits': [{'sha': candidate, 'subject': 'candidate'}],
+            'reviewed_tests': ['bb test'],
+            'decision_path': str(decision),
+            'producer': str(root / 'producer' / issue),
+            'qualification_profile': None,
+            'audit': {'required': False, 'verdict': 'not-run', 'path': None},
+            'finalization': {},
+        }
+        journal = {
+            'schema': 'symphony-staging-batch-journal.v1',
+            'batch_id': 'batch-test',
+            'repo': 'test',
+            'staging_bookmark': 'symphony-staging',
+            'state': state,
+            'old_staging_sha': old,
+            'new_staging_sha': new,
+            'validated_tree': 'd' * 40,
+            'validation': [['/bin/true']],
+            'validation_log': str(root / 'validation.log'),
+            'execution_receipts': [],
+            'routine_attestation': None,
+            'batch_record': str(root / 'stage' / 'batch-records' / 'test' / 'batch-test.json'),
+            'candidates': [entry],
+            'prepared_at': '2026-01-01T00:00:00Z',
+        }
+        return journal, entry, decision
+
+    def test_atomic_json_write_fsyncs_file_and_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / 'nested' / 'record.json'
+            with patch.object(gate.os, 'fsync', wraps=os.fsync) as fsync_mock, \
+                    patch.object(gate.os, 'replace', wraps=os.replace) as replace_mock:
+                gate.atomic_write_json(target, {'schema': 'example.v1'})
+            self.assertEqual({'schema': 'example.v1'}, json.loads(target.read_text()))
+            self.assertGreaterEqual(fsync_mock.call_count, 2)
+            replace_mock.assert_called_once()
+            self.assertFalse(list(target.parent.glob('*.tmp')))
+
+    def test_prepared_journal_is_written_before_bookmark_and_retry_skips_bookmark(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            issue = 'PRO-1'
+            candidate = 'a' * 40
+            base = 'b' * 40
+            old = '1' * 40
+            new = 'c' * 40
+            tree = 'd' * 40
+            reviewer = root / 'reviewer' / issue
+            reviewer.mkdir(parents=True)
+            decision = reviewer / 'review-decision.json'
+            decision.write_text(json.dumps({
+                'schema': 'symphony-pilot-review-decision.v1',
+                'issue': issue,
+                'verdict': 'approved',
+                'candidate_sha': candidate,
+                'base_sha': base,
+                'reviewed_tests': ['bb test'],
+                'finding': 'A substantive independent review finding.',
+            }))
+            producer = root / 'producer' / issue
+            (producer / '.git').mkdir(parents=True)
+            repo = root / 'repo'
+            (repo / '.jj').mkdir(parents=True)
+            config = {
+                'schema': 'symphony-repo-scopes.v1',
+                'repos': {
+                    'test': {
+                        'jj_repo': str(repo),
+                        'producer_root': str(root / 'producer'),
+                        'reviewer_root': str(root / 'reviewer'),
+                        'staging_bookmark': 'symphony-staging',
+                        'bookmark_prefix': 'symphony/',
+                        'validation': [['/bin/true']],
+                        'issues': {issue: ['src/']},
+                    },
+                },
+                'issue_repos': {issue: 'test'},
+            }
+            config_path = root / 'symphony-repos.json'
+            config_path.write_text(json.dumps(config))
+            pending_record = {
+                'schema': 'symphony-pending-stage.v1',
+                'issue': issue,
+                'repo': 'test',
+                'decision_path': str(decision),
+                'review_decision_sha256': hashlib.sha256(decision.read_bytes()).hexdigest(),
+                'candidate_sha': candidate,
+                'base_sha': base,
+                'bookmark': 'symphony/PRO-1',
+                'producer': str(producer),
+                'changed_paths': ['src/example.clj'],
+                'qualification_profile': None,
+                'candidate_commits': [{'sha': candidate, 'subject': 'candidate'}],
+                'reviewed_tests': ['bb test'],
+                'staging_tip_at_screen': old,
+                'queued_at': '2026-01-01T00:00:00Z',
+            }
+            pending_dir = root / 'stage' / 'pending' / 'test'
+            pending_dir.mkdir(parents=True)
+            (pending_dir / f'{issue}-{candidate}.json').write_text(json.dumps(pending_record))
+            state = {'bookmark_set': 0, 'journal_states_at_bookmark': []}
+
+            def fake_run(argv, **kwargs):
+                argv = [str(part) for part in argv]
+                if argv[0] == 'git':
+                    if 'rev-parse' in argv:
+                        return candidate
+                    if 'merge-base' in argv:
+                        return ''
+                    if 'diff' in argv:
+                        return 'src/example.clj'
+                if argv[0] == 'jj' and 'workspace' in argv and 'add' in argv:
+                    Path(argv[-1]).mkdir(parents=True, exist_ok=True)
+                    return ''
+                return ''
+
+            def fake_jj(repo_arg, *args, **kwargs):
+                if args and args[0] == 'bookmark' and 'set' in args:
+                    state['bookmark_set'] += 1
+                    journal_dir = root / 'stage' / 'batch-journals' / 'test'
+                    state['journal_states_at_bookmark'] = [
+                        json.loads(path.read_text())['state']
+                        for path in journal_dir.glob('*.json')
+                    ]
+                    return ''
+                if args and args[0] == 'git':
+                    return ''
+                if args and args[0] == 'log':
+                    expression = args[3] if len(args) > 3 else ''
+                    if 'conflicts()' in expression:
+                        return ''
+                    if f'({base}) & ancestors(symphony-staging)' in expression:
+                        return base
+                    if f'({old}) & ancestors({new})' in expression:
+                        return old
+                    if f'({new}) & ancestors(symphony-staging)' in expression:
+                        return new
+                    if 'ancestors(symphony-staging)' in expression:
+                        return candidate if state['bookmark_set'] else ''
+                    return ''
+                return ''
+
+            def fake_jj_commit(repo_arg, revision):
+                if revision == 'symphony-staging':
+                    return new if state['bookmark_set'] else old
+                if revision in {'@', '@-'}:
+                    return new
+                return candidate
+
+            def fake_staging_receipt(repo_arg, repo_cfg, candidate_sha, base_sha, stack,
+                                     old_sha, new_sha, mode, validated_tree, stage_log,
+                                     validation, reviewed_tests, audit, profile=None,
+                                     execution_receipts=None, routine_attestation=None):
+                path = root / 'state' / 'receipts' / f'{issue}-{candidate_sha[:12]}.json'
+                receipt = {
+                    'issue': issue,
+                    'candidate_sha': candidate_sha,
+                    'new_staging_sha': new_sha,
+                    'receipt_path': str(path),
+                }
+                gate.atomic_write_json(path, receipt)
+                return receipt
+
+            class EligibilityFinalizationStub:
+                def state_dir(self):
+                    return root / 'state'
+
+                def load_state(self, _issue, _cfg=None, _explicit=None):
+                    return {}
+
+                def record_staging(self, *_args, **_kwargs):
+                    return None
+
+            patches = [
+                patch.object(gate, 'STAGE_ROOT', root / 'stage'),
+                patch.object(gate, 'REPO_CONFIG_PATH', str(config_path)),
+                patch.object(gate, 'run', side_effect=fake_run),
+                patch.object(gate, 'jj', side_effect=fake_jj),
+                patch.object(gate, 'jj_commit', side_effect=fake_jj_commit),
+                patch.object(gate, 'commit_tree', return_value=tree),
+                patch.object(gate, 'jj_op_id', return_value='op-id'),
+                patch.object(gate, 'stage_eligibility', return_value={'status': 'eligible'}),
+                patch.object(gate, 'maybe_audit', return_value={'required': False, 'verdict': 'not-run', 'path': None}),
+                patch.object(gate, 'staging_receipt', side_effect=fake_staging_receipt),
+                patch.object(gate, 'eligibility', EligibilityFinalizationStub()),
+                patch.object(gate, 'linear_issue_for', return_value={
+                    'id': 'linear-id',
+                    'state': {'name': 'In Review'},
+                    'team': {'states': {'nodes': [{'id': 'done-id', 'name': 'Done'}]}},
+                }),
+                patch.object(gate, 'linear_comment'),
+                patch.object(gate, 'close_parent_children', return_value=[]),
+                patch.object(gate, 'graphql', return_value={
+                    'issueUpdate': {'success': True, 'issue': {'state': {'name': 'Done'}}},
+                }),
+            ]
+            for active in patches:
+                active.start()
+            try:
+                with patch.object(gate, '_finalize_batch_candidate',
+                                  side_effect=RuntimeError('injected finalization fault')):
+                    with self.assertRaisesRegex(RuntimeError, 'injected finalization fault'):
+                        gate.qualify_pending('test', [issue])
+                journals = list((root / 'stage' / 'batch-journals' / 'test').glob('*.json'))
+                self.assertEqual(1, len(journals))
+                journal = json.loads(journals[0].read_text())
+                self.assertEqual('finalizing', journal['state'])
+                self.assertEqual(['prepared'], state['journal_states_at_bookmark'])
+                self.assertEqual(1, state['bookmark_set'])
+
+                gate.qualify_pending('test', [issue])
+                self.assertEqual(1, state['bookmark_set'], 'resume must not move the bookmark again')
+                journal = json.loads(journals[0].read_text())
+                self.assertEqual('completed', journal['state'])
+                result = json.loads((reviewer / 'integration-result.json').read_text())
+                self.assertEqual(candidate, result['candidate_sha'])
+                self.assertEqual(new, result['new_staging_sha'])
+                self.assertFalse((pending_dir / f'{issue}-{candidate}.json').exists())
+                gate.qualify_pending('test', [issue])
+                self.assertEqual(1, state['bookmark_set'])
+                # Crash window: the journal is completed before the pending
+                # record is archived. The completed journal must still win.
+                gate.write_pending_candidate(pending_record)
+                gate.qualify_pending('test', [issue])
+                self.assertFalse((pending_dir / f'{issue}-{candidate}.json').exists())
+                self.assertEqual(1, state['bookmark_set'])
+            finally:
+                for active in reversed(patches):
+                    active.stop()
+
+    def test_resume_prepared_journal_at_old_tip_reruns_without_finalizing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            journal, _entry, _decision = self._journal_fixture(root, state='prepared')
+            with patch.object(gate, 'STAGE_ROOT', root / 'stage'), \
+                    patch.object(gate, 'jj_commit', return_value=journal['old_staging_sha']), \
+                    patch.object(gate, '_finalize_batch_candidate') as finalize_mock:
+                gate.write_batch_journal(journal)
+                result = gate._resume_journal_locked(
+                    journal, root / 'repo',
+                    {'name': 'test', 'staging_bookmark': 'symphony-staging'}, [], True)
+                self.assertEqual('rerun', result['status'])
+                finalize_mock.assert_not_called()
+                abandoned = (root / 'stage' / 'batch-journals' / 'test'
+                             / 'abandoned' / 'batch-test.json')
+                self.assertEqual('abandoned', json.loads(abandoned.read_text())['state'])
+                self.assertEqual([], gate.load_batch_journals('test', include_completed=True))
+
+    def test_resume_fails_closed_when_qualified_commit_is_not_in_staging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            journal, _entry, _decision = self._journal_fixture(root, state='staged')
+            with patch.object(gate, 'STAGE_ROOT', root / 'stage'), \
+                    patch.object(gate, 'jj_commit', return_value='e' * 40), \
+                    patch.object(gate, 'jj', return_value=''), \
+                    patch.object(gate, '_finalize_batch_candidate') as finalize_mock:
+                gate.write_batch_journal(journal)
+                with self.assertRaisesRegex(RuntimeError, 'holding fail-closed'):
+                    gate._resume_journal_locked(
+                        journal, root / 'repo',
+                        {'name': 'test', 'staging_bookmark': 'symphony-staging'}, [], False)
+            finalize_mock.assert_not_called()
+
+    def test_finalization_skips_duplicate_comment_and_done_when_receipt_exists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            journal, entry, decision = self._journal_fixture(root, state='finalizing')
+            receipt_path = root / 'state' / 'receipts' / f"PRO-1-{'a' * 12}.json"
+            receipt = {
+                'issue': 'PRO-1',
+                'candidate_sha': 'a' * 40,
+                'new_staging_sha': journal['new_staging_sha'],
+                'receipt_path': str(receipt_path),
+            }
+            gate.atomic_write_json(receipt_path, receipt)
+            entry['finalization']['receipt_path'] = str(receipt_path)
+            with patch.object(gate, 'STAGE_ROOT', root / 'stage'), \
+                    patch.object(gate, 'eligibility', None), \
+                    patch.object(gate, 'staging_receipt') as receipt_mock, \
+                    patch.object(gate, 'jj', return_value='a' * 40), \
+                    patch.object(gate, 'linear_issue_for', return_value={
+                        'id': 'linear-id',
+                        'state': {'name': 'In Review'},
+                        'team': {'states': {'nodes': [{'id': 'done-id', 'name': 'Done'}]}},
+                    }), \
+                    patch.object(gate, 'linear_comment') as comment_mock, \
+                    patch.object(gate, 'close_parent_children', return_value=[]) as children_mock, \
+                    patch.object(gate, 'graphql', return_value={
+                        'issueUpdate': {'success': True, 'issue': {'state': {'name': 'Done'}}},
+                    }) as graphql_mock:
+                first = gate._finalize_batch_candidate(
+                    journal, entry, root / 'repo',
+                    {'name': 'test', 'staging_bookmark': 'symphony-staging'})
+                second = gate._finalize_batch_candidate(
+                    journal, entry, root / 'repo',
+                    {'name': 'test', 'staging_bookmark': 'symphony-staging'})
+            self.assertEqual(first['receipt_path'], second['receipt_path'])
+            receipt_mock.assert_not_called()
+            comment_mock.assert_not_called()
+            children_mock.assert_called_once()
+            self.assertEqual(1, graphql_mock.call_count)
+            self.assertTrue(entry['finalization']['linear_done'])
+
+    def test_finalization_skips_all_linear_writes_when_issue_already_done(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            journal, entry, _decision = self._journal_fixture(root, state='finalizing')
+            with patch.object(gate, 'STAGE_ROOT', root / 'stage'), \
+                    patch.object(gate, 'eligibility', None), \
+                    patch.object(gate, 'staging_receipt', return_value={
+                        'issue': 'PRO-1',
+                        'candidate_sha': 'a' * 40,
+                        'new_staging_sha': journal['new_staging_sha'],
+                        'receipt_path': str(root / 'receipt.json'),
+                    }), \
+                    patch.object(gate, 'jj', return_value='a' * 40), \
+                    patch.object(gate, 'linear_issue_for', return_value={
+                        'id': 'linear-id',
+                        'state': {'name': 'Done'},
+                        'team': {'states': {'nodes': [{'id': 'done-id', 'name': 'Done'}]}},
+                    }), \
+                    patch.object(gate, 'linear_comment') as comment_mock, \
+                    patch.object(gate, 'graphql') as graphql_mock:
+                gate._finalize_batch_candidate(
+                    journal, entry, root / 'repo',
+                    {'name': 'test', 'staging_bookmark': 'symphony-staging'})
+            comment_mock.assert_not_called()
+            graphql_mock.assert_not_called()
+            self.assertEqual('already-done', entry['finalization']['linear_done'])
+
+
+    def test_process_startup_resumes_journal_without_duplicate_linear_writes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            journal, entry, decision = self._journal_fixture(root, state='finalizing')
+            decision.write_text(json.dumps({
+                'schema': 'symphony-pilot-review-decision.v1',
+                'issue': 'PRO-1',
+                'verdict': 'approved',
+                'candidate_sha': 'a' * 40,
+                'base_sha': 'b' * 40,
+                'reviewed_tests': ['bb test'],
+                'finding': 'A substantive independent review finding.',
+            }))
+            receipt_path = root / 'state' / 'receipts' / f"PRO-1-{'a' * 12}.json"
+            receipt = {
+                'issue': 'PRO-1',
+                'candidate_sha': 'a' * 40,
+                'new_staging_sha': journal['new_staging_sha'],
+                'receipt_path': str(receipt_path),
+            }
+            gate.atomic_write_json(receipt_path, receipt)
+            entry['finalization']['receipt_path'] = str(receipt_path)
+            repo = root / 'repo'
+            repo.mkdir()
+            config = {
+                'name': 'test',
+                'jj_repo': str(repo),
+                'producer_root': str(root / 'producer'),
+                'reviewer_root': str(root / 'reviewer'),
+                'staging_bookmark': 'symphony-staging',
+                'bookmark_prefix': 'symphony/',
+                'scopes': {'PRO-1': ['src/']},
+            }
+            with patch.object(gate, 'STAGE_ROOT', root / 'stage'), \
+                    patch.object(gate, 'resolve_repo', return_value=config), \
+                    patch.object(gate, 'eligibility', None), \
+                    patch.object(gate, 'jj_commit', return_value=journal['new_staging_sha']), \
+                    patch.object(gate, 'jj', side_effect=lambda _repo, *args, **kwargs: (
+                        journal['old_staging_sha']
+                        if f"({journal['old_staging_sha']}) & ancestors({journal['new_staging_sha']})"
+                        in (args[3] if len(args) > 3 else '')
+                        else 'a' * 40)), \
+                    patch.object(gate, 'staging_receipt') as receipt_mock, \
+                    patch.object(gate, 'linear_issue_for', return_value={
+                        'id': 'linear-id',
+                        'state': {'name': 'Done'},
+                        'team': {'states': {'nodes': [{'id': 'done-id', 'name': 'Done'}]}},
+                    }), \
+                    patch.object(gate, 'linear_issue',
+                                 side_effect=AssertionError('startup resume must not re-enter staging')), \
+                    patch.object(gate, 'linear_comment') as comment_mock, \
+                    patch.object(gate, 'close_parent_children') as children_mock, \
+                    patch.object(gate, 'graphql') as graphql_mock:
+                gate.write_batch_journal(journal)
+                gate.process(decision)
+                gate.process(decision)
+                stored = gate.load_batch_journals('test', include_completed=True)[0]
+            self.assertEqual('completed', stored['state'])
+            self.assertTrue((decision.with_name('integration-result.json')).is_file())
+            receipt_mock.assert_not_called()
+            comment_mock.assert_not_called()
+            children_mock.assert_not_called()
+            graphql_mock.assert_not_called()
 
 
 if __name__ == '__main__':

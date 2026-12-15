@@ -1,0 +1,56 @@
+#!/bin/sh
+# Launch the integration coordinator from literal EnvironmentFile values.
+#
+# systemd does not expand $VAR/${VAR}/~ inside EnvironmentFile and does not
+# shell-expand ExecStart.  Keep host-specific paths in the env file and let this
+# wrapper turn them into the coordinator's command-line contract.
+set -eu
+
+: "${SYMPHONY_ELIXIR_ROOT:?set SYMPHONY_ELIXIR_ROOT in the EnvironmentFile}"
+: "${SYMPHONY_COORDINATOR_REPO:?set SYMPHONY_COORDINATOR_REPO}"
+: "${SYMPHONY_COORDINATOR_REGISTRY:?set SYMPHONY_COORDINATOR_REGISTRY}"
+: "${SYMPHONY_COORDINATOR_LEDGER:?set SYMPHONY_COORDINATOR_LEDGER}"
+: "${SYMPHONY_COORDINATOR_ROOT:?set SYMPHONY_COORDINATOR_ROOT}"
+
+PYTHON=${SYMPHONY_COORDINATOR_PYTHON:-/usr/bin/python3}
+SCRIPT="$SYMPHONY_ELIXIR_ROOT/scripts/symphony_integration_coordinator.py"
+
+# One coordinator owns a cycle root.  This also prevents a manual --once run
+# from overlapping the long-running service.
+LOCK_DIR=${XDG_RUNTIME_DIR:-/tmp}
+exec 9>"$LOCK_DIR/symphony-integration-coordinator.lock"
+if ! flock -n 9; then
+    echo "another integration coordinator holds $LOCK_DIR/symphony-integration-coordinator.lock" >&2
+    exit 0
+fi
+
+set -- \
+    --interval "${SYMPHONY_COORDINATOR_INTERVAL:-60}" \
+    --repo "$SYMPHONY_COORDINATOR_REPO" \
+    --registry "$SYMPHONY_COORDINATOR_REGISTRY" \
+    --ledger "$SYMPHONY_COORDINATOR_LEDGER" \
+    --cycle-root "$SYMPHONY_COORDINATOR_ROOT"
+
+if [ "${SYMPHONY_COORDINATOR_APPLY:-0}" = "1" ]; then
+    set -- "$@" --apply
+fi
+if [ -n "${SYMPHONY_COORDINATOR_REVIEW_ISSUE:-}" ]; then
+    set -- "$@" --review-issue "$SYMPHONY_COORDINATOR_REVIEW_ISSUE"
+fi
+if [ -n "${SYMPHONY_COORDINATOR_REVIEWER_WORKSPACE_ROOT:-}" ]; then
+    set -- "$@" --reviewer-workspace-root "$SYMPHONY_COORDINATOR_REVIEWER_WORKSPACE_ROOT"
+fi
+if [ -n "${SYMPHONY_COORDINATOR_VALIDATION_CONFIG:-}" ]; then
+    set -- "$@" --validation-config "$SYMPHONY_COORDINATOR_VALIDATION_CONFIG"
+fi
+if [ -n "${SYMPHONY_COORDINATOR_AUTH_COMMAND:-}" ]; then
+    set -- "$@" --auth-command "$SYMPHONY_COORDINATOR_AUTH_COMMAND"
+fi
+if [ -n "${SYMPHONY_COORDINATOR_REPAIR_COMMAND:-}" ]; then
+    set -- "$@" --repair-command "$SYMPHONY_COORDINATOR_REPAIR_COMMAND"
+fi
+if [ -n "${SYMPHONY_REPO_CONFIG:-}" ]; then
+    set -- "$@" --repo-config "$SYMPHONY_REPO_CONFIG"
+fi
+
+exec "$PYTHON" "$SCRIPT" "$@"

@@ -1,0 +1,19 @@
+[Unit]
+Description=Symphony integration-reviewer lane
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Code/symphony/elixir
+EnvironmentFile=%h/.config/symphony/integration-reviewer.env
+# Explicit env, not shell expansion: the launcher must not source .env again.
+Environment=SYMPHONY_ENV_FILE=/dev/null
+ExecStart=%h/Code/symphony/elixir/symphony integration-reviewer
+Restart=on-failure
+RestartSec=20s
+TimeoutStopSec=90s
+UMask=0077
+
+[Install]
+WantedBy=default.target

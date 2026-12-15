@@ -21,7 +21,7 @@ workspace:
   cleanup_on_terminal: false
 
 agent:
-  max_concurrent_agents: 1
+  max_concurrent_agents: 4
   max_turns: 6
   max_continuation_retries: 3
   max_failure_retries: 3

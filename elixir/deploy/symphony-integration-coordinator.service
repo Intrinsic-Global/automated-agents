@@ -1,0 +1,18 @@
+[Unit]
+Description=Symphony integration coordinator (one cross-lane cycle)
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Code/symphony/elixir
+EnvironmentFile=%h/.config/symphony/integration-coordinator.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/Code/symphony/elixir/deploy/symphony-integration-coordinator
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=30s
+UMask=0077
+
+[Install]
+WantedBy=default.target

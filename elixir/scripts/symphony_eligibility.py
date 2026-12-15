@@ -24,6 +24,7 @@ import sys
 import tempfile
 
 from local_env import load_local_env
+from repo_config import resolve_repo_name
 
 load_local_env()
 
@@ -118,7 +119,7 @@ def resolve_repo(issue, explicit_config=None):
     document = load_repo_config(explicit_config)
     if document is None:
         return legacy_repo()
-    repo_name = document['issue_repos'].get(issue)
+    repo_name = resolve_repo_name(document, issue)
     if not repo_name:
         # Legacy PRF issues are not all listed in the newer scoped config.
         return legacy_repo()
