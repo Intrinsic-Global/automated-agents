@@ -10,6 +10,11 @@ def expand_path(value):
     return Path(os.path.expandvars(os.path.expanduser(value))).resolve()
 
 
+def env_path(name, default):
+    value = os.environ.get(name)
+    return expand_path(value if value else default)
+
+
 def jj_store(repo):
     metadata = repo / ".jj" / "repo"
     if metadata.is_dir():
@@ -32,9 +37,9 @@ def main(role):
     read_only = {worktree}
     read_write = {
         workspaces,
-        expand_path(os.environ.get("SYMPHONY_LOGS_ROOT", str(code_root / ".symphony-logs"))),
-        expand_path(os.environ.get("SYMPHONY_INTEGRATION_REVIEW_DIR", str(code_root / ".symphony-integration-reviews"))),
-        expand_path(os.environ.get("SYMPHONY_STATE_DIR", str(workspaces / ".symphony-state"))),
+        env_path("SYMPHONY_LOGS_ROOT", str(code_root / ".symphony-logs")),
+        env_path("SYMPHONY_INTEGRATION_REVIEW_DIR", str(code_root / ".symphony-integration-reviews")),
+        env_path("SYMPHONY_STATE_DIR", str(workspaces / ".symphony-state")),
     }
 
     configured_repos = set()
@@ -56,6 +61,28 @@ def main(role):
             candidate = expand_path(shared_repo)
             if candidate.is_dir():
                 configured_repos.add(candidate)
+        for name in (
+            "PRF_DEV_ROOT",
+            "PRF_DEV_JJ_REPO",
+            "PRF_DEV_QUALIFICATION_POLICY_ROOT",
+            "PRF_DEV_ROUTINE_TRUST_POLICY",
+            "PRF_DEV_INTEGRATION_AGENT_TRUST_POLICY",
+            "PRF_DEV_INTEGRATION_STABILITY_SNAPSHOT",
+            "PRF_DEV_INTEGRATION_STABILITY_REPORT",
+            "CLJ_TOOLS_JAR",
+            "CLJ_CONFIG",
+            "GITLIBS",
+            "CLOJURE_CLI_LOCAL_REPO",
+            "JAVA_HOME",
+        ):
+            value = os.environ.get(name)
+            if value:
+                configured_path = expand_path(value)
+                if configured_path.exists():
+                    read_only.add(configured_path)
+        routine_records = os.environ.get("PRF_DEV_ROUTINE_RECORDS_ROOT")
+        if routine_records:
+            read_write.add(expand_path(routine_records))
 
     for repo in configured_repos:
         if not repo.is_dir():
@@ -74,6 +101,10 @@ def main(role):
     paths = {path for path in read_only | read_write if path.exists()}
     directories = set()
     for path in paths:
+        if path.is_file():
+            directories.add(path.parent)
+        if path != code_root and code_root not in path.parents:
+            directories.add(path.parent)
         parent = path.parent
         while parent != code_root and code_root in parent.parents:
             directories.add(parent)

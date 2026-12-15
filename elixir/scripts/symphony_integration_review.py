@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 
 
@@ -31,6 +32,10 @@ MANIFEST_FIELDS = {
 }
 VALIDATION_FIELDS = {"command", "status", "tree", "ref", "sha256"}
 REQUIRED_INTEGRATION_VALIDATION = {"bb validate", "bb backstop"}
+PROMOTER_AUTHORIZATION_FIELDS = {
+    "schema", "issue", "repository_id", "source_commit", "source_tree",
+    "target_ref", "target_commit", "authorization",
+}
 
 
 class ReviewError(Exception):
@@ -122,15 +127,23 @@ def load_manifest(review_root: Path, issue: str, repo: Path) -> dict:
     staging_path = Path(manifest.get("staging_record", "")).expanduser()
     if staging_path.is_symlink() or not staging_path.is_file():
         raise ReviewError("aggregate staging qualification record is missing or unsafe")
-    if hashlib.sha256(staging_path.read_bytes()).hexdigest() != manifest.get("staging_sha256"):
+    staging_bytes = staging_path.read_bytes()
+    if hashlib.sha256(staging_bytes).hexdigest() != manifest.get("staging_sha256"):
         raise ReviewError("aggregate staging qualification record changed after review preparation")
-    validate_staging_record(staging_path, manifest)
+    validate_staging_record(staging_path, manifest, staging_bytes)
+    # Keep the exact digest-verified bytes for admission and promotion. Never
+    # parse one file revision and later re-read a different revision by path.
+    manifest["_staging_bytes"] = staging_bytes
     return manifest
 
 
-def validate_staging_record(path: Path, manifest: dict) -> tuple[dict, list[dict]]:
+def validate_staging_record(path: Path, manifest: dict, payload: bytes | None = None) -> tuple[dict, list[dict]]:
     try:
-        stage = json.loads(path.read_text(encoding="utf-8"))
+        if payload is None:
+            if path.is_symlink() or not path.is_file():
+                raise ReviewError("aggregate staging qualification record is missing or unsafe")
+            payload = path.read_bytes()
+        stage = json.loads(payload)
     except (OSError, json.JSONDecodeError) as exc:
         raise ReviewError("aggregate staging qualification record is unreadable JSON") from exc
     if not isinstance(stage, dict) or set(stage) != STAGING_FIELDS:
@@ -237,6 +250,8 @@ def prepare(args: argparse.Namespace) -> dict:
     if staging_path.is_symlink() or not staging_path.is_file():
         raise ReviewError("aggregate staging qualification record must be a regular file")
     staging_path = staging_path.resolve()
+    staging_bytes = staging_path.read_bytes()
+    staging_sha256 = hashlib.sha256(staging_bytes).hexdigest()
     manifest = {
         "schema": "symphony.integration-review-manifest.v1",
         "issue": args.issue,
@@ -249,9 +264,9 @@ def prepare(args: argparse.Namespace) -> dict:
         "reviewed_commits": commits,
         "issues": args.issues,
         "staging_record": str(staging_path),
-        "staging_sha256": hashlib.sha256(staging_path.read_bytes()).hexdigest(),
+        "staging_sha256": staging_sha256,
     }
-    validate_staging_record(staging_path, manifest)
+    validate_staging_record(staging_path, manifest, staging_bytes)
     path = args.review_root / "manifests" / f"{args.issue}.json"
     write_exclusive(path, manifest)
     return {"status": "prepared", "manifest": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
@@ -274,8 +289,7 @@ def context(args: argparse.Namespace) -> dict:
     diff = diff_result.stdout
     diff_path = workspace / "candidate.diff"
     write_exclusive_bytes(diff_path, diff)
-    source_record = Path(manifest["staging_record"])
-    staging_copy = source_record.read_bytes()
+    staging_copy = manifest["_staging_bytes"]
     if hashlib.sha256(staging_copy).hexdigest() != manifest["staging_sha256"]:
         raise ReviewError("aggregate staging qualification changed while preparing reviewer inputs")
     staging_path = workspace / "staging-admission.json"
@@ -419,22 +433,182 @@ def transition_review_issue_to_state(identifier: str, target_state: str) -> str:
     return target_state.lower()
 
 
-def promote(args: argparse.Namespace, manifest: dict, review_path: Path, decision_path: Path) -> dict:
-    repo_root = Path(manifest["repo"])
-    prf_dev_root = Path(os.environ.get(
+def _prf_dev_root() -> Path:
+    return Path(os.environ.get(
         "PRF_DEV_ROOT", Path(__file__).resolve().parents[3] / "prf-dev"
     )).expanduser().resolve(strict=True)
-    sys.path.insert(0, str(prf_dev_root / "src"))
+
+
+def _promoter_authorization_path(review_root: Path, issue: str) -> Path:
+    return review_root / "authorizations" / f"{issue}.json"
+
+
+def _validate_promoter_authorization(document: dict, manifest: dict, issue: str) -> dict:
+    if not isinstance(document, dict) or set(document) != PROMOTER_AUTHORIZATION_FIELDS:
+        raise ReviewError("stored promoter authorization fields do not match the v1 contract")
+    if document.get("schema") != "symphony.integration-promoter-authorization.v1":
+        raise ReviewError("stored promoter authorization has an unsupported schema")
+    expected = {
+        "issue": issue,
+        "source_commit": manifest["source_commit"],
+        "source_tree": manifest["source_tree"],
+        "target_ref": manifest["target_ref"],
+        "target_commit": manifest["target_commit"],
+    }
+    if any(document.get(key) != value for key, value in expected.items()):
+        raise ReviewError("stored promoter authorization does not bind the prepared candidate and target")
+    repository_id = document.get("repository_id")
+    if not isinstance(repository_id, str) or not repository_id:
+        raise ReviewError("stored promoter authorization has no repository identity")
+    authorization = document.get("authorization")
+    if not isinstance(authorization, dict):
+        raise ReviewError("stored promoter authorization payload is malformed")
+    required = {
+        "schema": "prf-dev.interactive-agent-authentication.v1",
+        "status": "authenticated",
+        "principal": "agent-c-staging",
+        "workspace_id": "agent-c-staging",
+        "role": "integration-promoter",
+        "repository_id": repository_id,
+        "source_ref": manifest["source_commit"],
+        "commit": manifest["source_commit"],
+        "tree": manifest["source_tree"],
+        "target_ref": manifest["target_ref"],
+        "target_commit": manifest["target_commit"],
+    }
+    if any(authorization.get(key) != value for key, value in required.items()):
+        raise ReviewError("stored promoter authorization does not prove the exact candidate, target, and role")
+    if not isinstance(authorization.get("challenge_id"), str) or not authorization["challenge_id"]:
+        raise ReviewError("stored promoter authorization has no challenge identity")
+    return authorization
+
+
+def load_promoter_authorization(review_root: Path, issue: str, manifest: dict) -> tuple[dict, Path, str] | None:
+    path = _promoter_authorization_path(review_root, issue)
+    if not path.exists():
+        return None
+    if path.is_symlink() or not path.is_file():
+        raise ReviewError("stored promoter authorization is missing or unsafe")
+    payload = path.read_bytes()
     try:
-        from prf_dev.integration import JJRepository, IntegrationError, preflight, promote as promote_integration, verify
-        from prf_dev.agent_auth import AgentAuthError, verify_response as verify_agent_response
+        document = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        raise ReviewError("stored promoter authorization is unreadable JSON") from exc
+    return _validate_promoter_authorization(document, manifest, issue), path, hashlib.sha256(payload).hexdigest()
+
+
+def authorize(args: argparse.Namespace) -> dict:
+    repo = Path(args.repo).expanduser().resolve(strict=True)
+    manifest = load_manifest(args.review_root, args.issue, repo)
+    repository_id = os.environ.get("PRF_DEV_INTEGRATION_REPOSITORY_ID", "").strip()
+    trust_policy = os.environ.get("PRF_DEV_INTEGRATION_AGENT_TRUST_POLICY", "").strip()
+    auth_state = os.environ.get("PRF_DEV_INTEGRATION_AGENT_AUTH_STATE", "").strip()
+    auth_response = os.environ.get("PRF_DEV_INTEGRATION_AGENT_AUTH_RESPONSE", "").strip()
+    if not all((repository_id, trust_policy, auth_state, auth_response)):
+        raise ReviewError("independent integration-promoter authorization is not configured")
+    stability_snapshot = os.environ.get("PRF_DEV_INTEGRATION_STABILITY_SNAPSHOT")
+    snapshot_payload = None
+    if stability_snapshot:
+        source = Path(stability_snapshot).expanduser()
+        if source.is_symlink() or not source.is_file():
+            raise ReviewError("staging stability snapshot is missing or unsafe")
+        snapshot_payload = source.read_bytes()
+    sys.path.insert(0, str(_prf_dev_root() / "src"))
+    try:
+        from prf_dev.integration import JJRepository
+        from prf_dev.agent_auth import AgentAuthError, verify_response
+    except ImportError as exc:
+        raise ReviewError("prf-dev agent authorization support is unavailable") from exc
+    try:
+        authorization = verify_response(
+            JJRepository(repo),
+            repository_id=repository_id,
+            workspace_id="agent-c-staging",
+            trust_path=Path(trust_policy),
+            state_file=Path(auth_state),
+            response_file=Path(auth_response),
+            ref=manifest["source_commit"],
+            role="integration-promoter",
+            target_ref=manifest["target_ref"],
+        )
+    except (AgentAuthError, OSError) as exc:
+        raise ReviewError(str(exc)) from exc
+    document = {
+        "schema": "symphony.integration-promoter-authorization.v1",
+        "issue": args.issue,
+        "repository_id": repository_id,
+        "source_commit": manifest["source_commit"],
+        "source_tree": manifest["source_tree"],
+        "target_ref": manifest["target_ref"],
+        "target_commit": manifest["target_commit"],
+        "authorization": authorization,
+    }
+    _validate_promoter_authorization(document, manifest, args.issue)
+    path = _promoter_authorization_path(args.review_root, args.issue)
+    write_exclusive(path, document)
+    result = {
+        "status": "authorized",
+        "authorization_record": str(path),
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "source_commit": manifest["source_commit"],
+        "target_commit": manifest["target_commit"],
+    }
+    if snapshot_payload is not None:
+        snapshot_path = args.review_root / "stability" / f"{args.issue}-snapshot.json"
+        try:
+            write_exclusive_bytes(snapshot_path, snapshot_payload)
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+        result["stability_snapshot"] = str(snapshot_path)
+    return result
+
+
+def _wait_for_stability_window(snapshot_path: str | Path) -> None:
+    """Wait for the configured quiet window without exceeding the hook budget."""
+    try:
+        maximum = int(os.environ.get("SYMPHONY_STABILITY_WAIT_SECONDS", "600"))
+    except ValueError as exc:
+        raise ReviewError("SYMPHONY_STABILITY_WAIT_SECONDS must be an integer") from exc
+    if maximum < 0:
+        raise ReviewError("SYMPHONY_STABILITY_WAIT_SECONDS must not be negative")
+    try:
+        snapshot = json.loads(Path(snapshot_path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    observed_at = snapshot.get("observed_at") if isinstance(snapshot, dict) else None
+    if not isinstance(observed_at, int) or isinstance(observed_at, bool):
+        return
+    remaining = 600 - (int(time.time()) - observed_at)
+    if 0 < remaining <= maximum:
+        time.sleep(remaining)
+
+
+def _stability_window_pending(report: dict) -> bool:
+    blockers = report.get("blockers") if isinstance(report, dict) else None
+    return bool(blockers) and all(
+        isinstance(item, str) and item.startswith("staging stability window is too short:")
+        for item in blockers
+    )
+
+
+def promote(args: argparse.Namespace, manifest: dict, review_path: Path, decision_path: Path) -> dict:
+    repo_root = Path(manifest["repo"])
+    sys.path.insert(0, str(_prf_dev_root() / "src"))
+    try:
+        from prf_dev.integration import (
+            JJRepository, IntegrationError, check_staging_stability,
+            preflight, promote as promote_integration, verify,
+        )
     except ImportError as exc:
         raise ReviewError("prf-dev integration gate is unavailable") from exc
 
     stage_path = Path(manifest["staging_record"])
-    stage, executions = validate_staging_record(stage_path, manifest)
+    stage_bytes = manifest.get("_staging_bytes")
+    if not isinstance(stage_bytes, bytes) or hashlib.sha256(stage_bytes).hexdigest() != manifest["staging_sha256"]:
+        raise ReviewError("aggregate staging qualification changed after review preparation")
+    _, executions = validate_staging_record(stage_path, manifest, stage_bytes)
     review_bytes = review_path.read_bytes()
-    stage_bytes = stage_path.read_bytes()
     admission = {
         "schema": "prf-dev.integration-admission.v2",
         "status": "admitted",
@@ -483,35 +657,39 @@ def promote(args: argparse.Namespace, manifest: dict, review_path: Path, decisio
     staging_refs = ("agent-c-staging", "symphony-staging")
     gate_repo = JJRepository(repo_root)
     try:
+        stability_report = os.environ.get("PRF_DEV_INTEGRATION_STABILITY_REPORT")
+        stability_snapshot = os.environ.get("PRF_DEV_INTEGRATION_STABILITY_SNAPSHOT")
+        stored_snapshot = args.review_root / "stability" / f"{args.issue}-snapshot.json"
+        if stored_snapshot.is_file() and not stored_snapshot.is_symlink():
+            stability_snapshot = str(stored_snapshot)
+        if stability_snapshot:
+            stability = check_staging_stability(gate_repo, stability_snapshot)
+            if _stability_window_pending(stability):
+                _wait_for_stability_window(stability_snapshot)
+                stability = check_staging_stability(gate_repo, stability_snapshot)
+            stability_path = promotion_root / f"{args.issue}-stability.json"
+            write_exclusive(stability_path, stability)
+            stability_report = str(stability_path)
         report = preflight(
             gate_repo,
             manifest["source_commit"],
             manifest["target_ref"],
             admission_path,
             staging_refs=staging_refs,
-            stability_report=os.environ.get("PRF_DEV_INTEGRATION_STABILITY_REPORT"),
+            stability_report=stability_report,
             require_stability=True,
         )
         write_exclusive(preflight_path, report)
         if report.get("status") != "ready":
-            return {"promotion_status": "blocked", "preflight_report": str(preflight_path),
+            return {"promotion_status": "blocked", "admission_record": str(admission_path),
+                    "preflight_report": str(preflight_path),
                     "blockers": report.get("blockers", [])}
-        repository_id = os.environ.get("PRF_DEV_INTEGRATION_REPOSITORY_ID", "").strip()
-        trust_policy = os.environ.get("PRF_DEV_INTEGRATION_AGENT_TRUST_POLICY", "").strip()
-        auth_state = os.environ.get("PRF_DEV_INTEGRATION_AGENT_AUTH_STATE", "").strip()
-        auth_response = os.environ.get("PRF_DEV_INTEGRATION_AGENT_AUTH_RESPONSE", "").strip()
-        if not all((repository_id, trust_policy, auth_state, auth_response)):
-            return {"promotion_status": "blocked", "preflight_report": str(preflight_path),
+        stored_authorization = load_promoter_authorization(args.review_root, args.issue, manifest)
+        if stored_authorization is None:
+            return {"promotion_status": "blocked", "admission_record": str(admission_path),
+                    "preflight_report": str(preflight_path),
                     "reason": "independent integration-promoter authorization is not configured"}
-        authorization = verify_agent_response(
-            gate_repo, repository_id=repository_id, workspace_id="agent-c-staging",
-            trust_path=Path(trust_policy), state_file=Path(auth_state),
-            response_file=Path(auth_response), ref=manifest["source_commit"],
-            role="integration-promoter", target_ref=manifest["target_ref"],
-        )
-        if (authorization.get("commit") != manifest["source_commit"]
-                or authorization.get("tree") != manifest["source_tree"]):
-            raise ReviewError("promoter authorization is not bound to the reviewed candidate")
+        authorization, authorization_path, authorization_sha256 = stored_authorization
         promoted = promote_integration(
             gate_repo,
             manifest["source_commit"],
@@ -524,13 +702,16 @@ def promote(args: argparse.Namespace, manifest: dict, review_path: Path, decisio
             promotion_authorization=authorization,
         )
         verification = verify(gate_repo, promotion_path)
-    except (ReviewError, IntegrationError, AgentAuthError, OSError) as exc:
+    except (ReviewError, IntegrationError, OSError) as exc:
         return {"promotion_status": "blocked", "admission_record": str(admission_path),
                 "preflight_report": str(preflight_path), "promotion_record": str(promotion_path),
                 "reason": str(exc)}
-    return {"promotion_status": promoted.get("status"), "admission_record": str(admission_path),
-            "preflight_report": str(preflight_path), "promotion_record": str(promotion_path),
-            "verification": verification}
+    result = {"promotion_status": promoted.get("status"), "admission_record": str(admission_path),
+              "preflight_report": str(preflight_path), "promotion_record": str(promotion_path),
+              "verification": verification,
+              "promotion_authorization_record": str(authorization_path),
+              "promotion_authorization_sha256": authorization_sha256}
+    return result
 
 
 def main() -> int:
@@ -547,6 +728,14 @@ def main() -> int:
                                 help="exact-tree aggregate prf-dev.staging-admission.v1 record with test receipts")
     prepare_parser.add_argument("--review-root", type=Path, default=default_review_root())
     prepare_parser.set_defaults(run=prepare)
+
+    authorize_parser = subparsers.add_parser(
+        "authorize", help="consume a fresh promoter challenge before routing the review"
+    )
+    authorize_parser.add_argument("--repo", type=Path, required=True)
+    authorize_parser.add_argument("--issue", required=True)
+    authorize_parser.add_argument("--review-root", type=Path, default=default_review_root())
+    authorize_parser.set_defaults(run=authorize)
 
     for name in ("context", "record"):
         sub = subparsers.add_parser(name)

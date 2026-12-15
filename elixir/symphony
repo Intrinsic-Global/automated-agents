@@ -66,7 +66,7 @@ bind_rw() {
     fi
 }
 
-for path in /usr /bin /lib /lib64 /run /etc /sys; do
+for path in /usr /bin /lib /lib64 /run /etc /sys /workspace; do
     bind_ro "$path"
 done
 bind_ro /etc/resolv.conf
@@ -255,7 +255,7 @@ run_role() {
         --setenv SYMPHONY_INTEGRATION_REVIEW_DIR "${SYMPHONY_INTEGRATION_REVIEW_DIR:-$CODE/.symphony-integration-reviews}"
         --setenv SYMPHONY_REVIEWER_ID "symphony-integration-reviewer"
         --setenv SYMPHONY_ELIGIBILITY_SCRIPT "${SYMPHONY_ELIGIBILITY_SCRIPT:-$WORKTREE/scripts/symphony_eligibility.py}"
-        --setenv SYMPHONY_STATE_DIR "${SYMPHONY_STATE_DIR:-}"
+        --setenv SYMPHONY_STATE_DIR "${SYMPHONY_STATE_DIR:-$SYMPHONY_WORKSPACES_ROOT/.symphony-state}"
         --setenv CODEX_BIN "${CODEX_BIN:-codex}"
         --setenv SEW_SIMULATION_ROOT "${SEW_SIMULATION_ROOT:-}"
         --setenv SEW_SIMULATION_JJ_ROOT "${SEW_SIMULATION_JJ_ROOT:-}"

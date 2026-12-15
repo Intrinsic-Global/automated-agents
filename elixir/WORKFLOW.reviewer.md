@@ -104,7 +104,13 @@ If any of those is missing, treat it as a host/environment blocker: post the exa
 
 Do **not** approve issues whose acceptance requires authority you do not have: owner signatures, external approvals, deployments or transaction broadcasts, public-chain finality, spending, or missing prerequisite gates. Keep those blocked in `In Review` with a precise missing-evidence/authority comment. This explicitly includes PRO-47, PRO-53, PRO-54, PRO-87, PRO-97/PRO-98 before their prerequisites, and any Base Sepolia broadcast.
 
-The reviewer only writes `review-decision.json`. For PRF, the host `after_run` hook runs the fast candidate screen and queues the approved candidate; it does not move `symphony-staging`, create an accepted staging receipt, or mark the issue Done. The operator batch-qualification command performs full validation once for compatible candidates, then advances `symphony-staging`, records accepted receipts, and marks those issues Done. Integration promotion remains separate.
+The reviewer only writes `review-decision.json`. For PRF, the host `after_run` hook records the
+approved candidate in the pending queue before any candidate-controlled command runs. Automatic
+`routine-source` candidates are checked, formatted, fully validated, and audited in the isolated
+Bubblewrap path; higher-risk profiles wait for the operator batch-qualification command. The
+operator command performs full validation once for compatible candidates, then advances
+`symphony-staging`, records accepted receipts, and marks those issues Done. Integration promotion
+remains separate.
 
 Use the `linear_graphql` tool for every Linear write (`commentCreate`, `issueUpdate`). The app connector can require an unavailable approval and silently drop the write.
 
@@ -129,7 +135,12 @@ The producer checkout is `$SYMPHONY_WORKSPACES_ROOT/prf-coder-v2/{{ issue.identi
    {"schema":"symphony-pilot-review-decision.v1","issue":"{{ issue.identifier }}","verdict":"approved","candidate_sha":"<40 lowercase hex Git SHA>","base_sha":"<40 lowercase hex Git SHA>","reviewed_tests":["<exact successful test command>"],"finding":"<independent concise finding>"}
    ```
 
-   For PRF, the host-side `after_run` hook validates the decision, imports the exact commit into JJ, and checks it with `bb backstop:fast`. A `routine-source` candidate advances automatically only after the pinned profile and Linear dependency receipts pass, full validation and staging audit pass on its exact combined tree, and the guarded `symphony-staging` move succeeds. Higher-risk profiles do not use that automatic route. Integration promotion remains a separate reviewed transition.
+   For PRF, the host-side `after_run` hook validates the decision, imports the exact commit into JJ,
+   and records it in the pending queue. A `routine-source` candidate advances automatically only after
+   the pinned profile and Linear dependency receipts pass, isolated candidate checks and full
+   validation succeed, the staging audit passes on its exact combined tree, and the guarded
+   `symphony-staging` move succeeds. Higher-risk profiles do not use that automatic route. Integration
+   promotion remains a separate reviewed transition.
 4. Leave the issue `In Review` and do not push to Git main. If staging qualification fails, preserve the failure report and reconcile the pending candidate before retrying. Preserve all existing named agent bookmarks/workspaces.
 
 **Do not attempt a direct merge from inside Codex.** Only the host `symphony-stage-reviewed.py --qualify-pending` command may advance `symphony-staging`; it never writes `agent-c-staging`. Integration promotion remains a separate gate.

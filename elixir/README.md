@@ -191,14 +191,16 @@ The refs are intentionally separate so their writers cannot race on one staging 
 Symphony staging advances while an independent issue is still being coded, the agent may continue from that
 pinned base; the host does not rebase the workspace. Review and staging admission accept an older
 base only when it remains an ancestor of current staging. The host combines each reviewed candidate
-with current `symphony-staging`, rejects conflicts or diverged history, and runs bb backstop:fast before
-recording it in the pending staging queue. The PRF host configuration now auto-qualifies one
-`routine-source` candidate at a time when its profile and Linear dependency receipts permit it.
-The host requires the separately configured, digest-pinned prf-dev policy, runs full validation and
-the staging audit against the exact combined tree, then advances only `symphony-staging` and records
-the profile and qualification receipt. It never batches unrelated candidates automatically, so
-cross-issue semantic compatibility is not inferred from path separation. Higher-risk profiles do
-not use this automatic route. Inspect pending candidates with `--list-pending prf`; the explicit
+with current `symphony-staging`, rejects conflicts or diverged history, and records it in the pending
+staging queue before executing any candidate-controlled command. The PRF host configuration
+auto-qualifies one `routine-source` candidate at a time when its profile and Linear dependency
+receipts permit it. Automatic admission fails closed unless the separately configured, digest-pinned
+prf-dev policy module and profile set match their configured SHA-256 values. The host runs candidate
+checks, formatting, full validation, and the staging audit against the exact tree, then advances only
+`symphony-staging` and records the profile and qualification receipt. It never batches unrelated
+candidates automatically, so cross-issue semantic compatibility is not inferred from path separation.
+Higher-risk profiles are queued for the explicit operator batch route rather than rejected or
+automatically executed. Inspect pending candidates with `--list-pending prf`; the explicit
 `--qualify-pending prf <ISSUE ...>` path remains available for separately reviewed batch handling.
 A durable batch record is retained under staging-integrations/batch-records. Integration still
 requires review and qualification of the exact combined interactive and Symphony histories; neither
@@ -209,7 +211,9 @@ coder, reviewer, and stager signing configuration. Symphony reruns the configure
 on the exact reviewed commit and full validation on the exact combined staging tree, both inside
 Bubblewrap with networking disabled, host home hidden, private temporary scratch filesystems, the
 candidate mounted as the only writable host-backed project path, and the check executable mounted
-read-only. It writes digest-bound
+read-only. The host must provide the `/workspace` mountpoint and make any required toolchain caches
+available outside the hidden home; an unavailable mountpoint or cache blocks admission rather than
+falling back to host execution. It writes digest-bound
 `symphony.command-execution.v1` artifacts, passes them to `prf-dev routine stage --execution-receipts`,
 and verifies the resulting signed record before and after advancing `symphony-staging`. Missing
 configuration, a failed command, a changed tree, or failed signature verification blocks admission.
@@ -236,11 +240,14 @@ For the PRF host workflow, workspace granularity, pending candidate qualificatio
 steps, see the [PRF Symphony operator runbook](docs/prf-automation-runbook.md). Staging qualification
 requires an operator to choose a compatible batch; promotion from staging to integration remains a
 separate guarded repository operation. For an assembled candidate, pin a review manifest with
-`scripts/symphony_integration_review.py prepare`, then run the isolated
-`./symphony integration-reviewer` lane using the `symphony-integration` and
-`symphony-integration-review` labels. Its host hooks require exact-tree aggregate validation
-evidence, then run the `prf-dev integration preflight/promote/verify` gate after independent
-approval. Promotion advances only local `integration`; publishing `main` remains separate.
+`scripts/symphony_integration_review.py prepare`, capture the staging-stability snapshot, and use
+`scripts/symphony_integration_review.py authorize` to consume the short-lived promoter challenge
+before routing. Then run the isolated `./symphony integration-reviewer` lane using the
+`symphony-integration` and `symphony-integration-review` labels. Its host hooks require exact-tree
+aggregate validation evidence, use the retained promoter authorization, generate a fresh stability
+report from the snapshot, and run the `prf-dev integration preflight/promote/verify` gate after
+independent approval. Promotion advances only local `integration`; publishing `main` remains
+separate.
 
 For PRF lane launches, `./symphony` validates the selected workflow's project or exact issue scope,
 state, routing labels, workspace mount, and host tools before launch. It holds a `flock` lock for the lane's workspace root

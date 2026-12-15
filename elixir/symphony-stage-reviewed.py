@@ -9,9 +9,9 @@ The gate never modifies GitHub main, publishes, deploys or changes authority.
 """
 import fcntl
 import hashlib
-import importlib.util
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import re
 import shlex
@@ -19,7 +19,9 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
+import types
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'scripts'))
@@ -161,22 +163,38 @@ def resolve_repo(issue):
     return cfg
 
 
+def _sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
 def candidate_qualification_profile(repo_cfg, changed_paths):
-    """Classify from the separately pinned prf-dev policy, never from model labels."""
+    """Classify from a digest-pinned, independently controlled prf-dev policy root."""
     root_value = repo_cfg.get('qualification_policy_root')
     if not root_value:
         raise RuntimeError('Automatic staging requires a separately configured qualification policy root')
+    expected_module = str(repo_cfg.get('qualification_policy_module_sha256', ''))
+    expected_policy = str(repo_cfg.get('qualification_policy_sha256', ''))
+    if not re.fullmatch(r'[0-9a-f]{64}', expected_module) or not re.fullmatch(r'[0-9a-f]{64}', expected_policy):
+        raise RuntimeError('Automatic staging requires pinned qualification module and policy SHA-256 digests')
     root = Path(root_value).expanduser().resolve()
     module_path = root / 'src' / 'prf_dev' / 'qualification.py'
     policy_path = root / 'policies' / 'qualification-profiles.v1.json'
     if not module_path.is_file() or not policy_path.is_file():
         raise RuntimeError('Pinned qualification policy module or profile set is unavailable: ' + str(root))
-    spec = importlib.util.spec_from_file_location('symphony_pinned_qualification', module_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError('Cannot load qualification policy module from configured root')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    if module_path.is_symlink() or policy_path.is_symlink():
+        raise RuntimeError('Pinned qualification policy module and profile set must be regular files')
+    module_bytes = module_path.read_bytes()
+    if hashlib.sha256(module_bytes).hexdigest() != expected_module:
+        raise RuntimeError('Pinned qualification policy module differs from its configured digest')
+    if _sha256(policy_path) != expected_policy:
+        raise RuntimeError('Pinned qualification policy profile set differs from its configured digest')
+    module = types.ModuleType('symphony_pinned_qualification')
+    module.__file__ = str(module_path)
+    module.__package__ = 'prf_dev'
+    exec(compile(module_bytes, str(module_path), 'exec'), module.__dict__)
     policy, digest = module.load_policy(policy_path)
+    if digest != expected_policy:
+        raise RuntimeError('Qualification policy module returned an unexpected policy digest')
     profile = module.classify_paths(changed_paths, policy)
     profile['policy_sha256'] = digest
     return profile
@@ -287,23 +305,49 @@ def _routine_signing_config():
             if not path.is_file():
                 raise RuntimeError('Configured masked credential path must be a regular file: ' + str(path))
             masked_credentials.add(str(path.resolve()))
+    for env_name in (
+        'PRF_DEV_INTEGRATION_AGENT_AUTH_STATE',
+        'PRF_DEV_INTEGRATION_AGENT_AUTH_RESPONSE',
+    ):
+        raw_path = os.environ.get(env_name, '').strip()
+        if raw_path:
+            path = Path(raw_path).expanduser()
+            if path.is_file():
+                masked_credentials.add(str(path.resolve()))
+                if env_name.endswith('_STATE'):
+                    lock = path.with_name(path.name + '.lock')
+                    if lock.is_file():
+                        masked_credentials.add(str(lock.resolve()))
+    review_root = Path(os.environ.get(
+        'SYMPHONY_INTEGRATION_REVIEW_DIR',
+        str(Path(os.environ.get('CODE_ROOT', Path.home() / 'Code')) / '.symphony-integration-reviews'),
+    )).expanduser()
+    for directory in ('authorizations', 'promotions', 'stability'):
+        for path in (review_root / directory).glob('*.json'):
+            if path.is_file():
+                masked_credentials.add(str(path.resolve()))
     config['masked_host_credentials'] = sorted(masked_credentials - set(config['masked_signer_keys']))
     return config
+
+
+def _private_directory(path, description, *, exist_ok):
+    path.mkdir(mode=0o700, exist_ok=exist_ok)
+    metadata = path.lstat()
+    if (stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode)
+            or metadata.st_uid != os.getuid() or stat.S_IMODE(metadata.st_mode) & 0o077):
+        raise RuntimeError(f'{description} must be a private directory owned by the current user')
+    return path
 
 
 def _private_record_dir(root, issue, candidate, run_id):
     if not re.fullmatch(r'[A-Z][A-Z0-9]*-[0-9]+', issue) or not RE_SHA.fullmatch(candidate):
         raise RuntimeError('Invalid issue or candidate identity for routine evidence directory')
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = root
-    if path.is_symlink() or stat.S_IMODE(path.stat().st_mode) & 0o077:
-        raise RuntimeError('Routine records root must be private and must not be a symlink')
-    for component in (issue, candidate, run_id):
-        path = path / component
-        path.mkdir(mode=0o700, exist_ok=False)
-        if path.is_symlink() or stat.S_IMODE(path.stat().st_mode) & 0o077:
-            raise RuntimeError('Routine evidence directories must be private and must not be symlinks')
-    return path
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+', str(run_id)) or str(run_id) in {'.', '..'}:
+        raise RuntimeError('Invalid routine evidence run identity')
+    path = _private_directory(root, 'Routine records root', exist_ok=True)
+    for component in (issue, candidate):
+        path = _private_directory(path / component, 'Routine evidence directory', exist_ok=True)
+    return _private_directory(path / str(run_id), 'Routine evidence run directory', exist_ok=False)
 
 
 def _write_private(path, data):
@@ -336,7 +380,11 @@ def _write_private_bytes(path, encoded):
 def _run_isolated(argv, cwd, signer_keys, extra_mask_paths=None, log=None):
     """Run candidate-controlled code in the qualified Bubblewrap namespace."""
     command = [str(value) for value in argv]
+    if not command or not command[0]:
+        raise RuntimeError('Isolated qualification command must not be empty')
     working = Path(cwd).resolve()
+    if not working.is_dir():
+        raise RuntimeError('Isolated qualification working directory is missing: ' + str(working))
     executable = shutil.which(command[0]) if '/' not in command[0] else command[0]
     if executable is None or not Path(executable).is_file() or not os.access(executable, os.X_OK):
         raise RuntimeError('Configured qualification command executable cannot be resolved: ' + command[0])
@@ -346,17 +394,29 @@ def _run_isolated(argv, cwd, signer_keys, extra_mask_paths=None, log=None):
     if bwrap is None:
         raise RuntimeError('bwrap is required for signed routine-source staging')
     bwrap = str(Path(bwrap).resolve())
+    if not Path('/workspace').is_dir():
+        raise RuntimeError(
+            'Isolated qualification requires a host /workspace mountpoint; '
+            'create it in the host image or launcher before staging'
+        )
     runner = [bwrap, '--die-with-parent', '--unshare-user', '--unshare-pid', '--unshare-net',
               '--cap-drop', 'ALL', '--ro-bind', '/', '/', '--proc', '/proc', '--dev', '/dev',
               '--tmpfs', '/run', '--tmpfs', '/tmp', '--tmpfs', '/home',
               '--dir', '/run/symphony-tools', '--ro-bind', executable, '/run/symphony-tools/command',
               '--dir', '/workspace',
               '--bind', str(working), '/workspace', '--chdir', '/workspace']
+    masked_paths = []
     for key in [*signer_keys, *(extra_mask_paths or [])]:
-        # Home is hidden as a whole. Explicit masks cover any credentials stored elsewhere.
-        if Path(key).is_relative_to(Path.home()):
+        resolved = str(Path(key).resolve())
+        # The qualified namespace hides /home. Explicit masks must cover every
+        # credential outside it, even when the host HOME is not below /home.
+        if resolved == '/home' or Path('/home') in Path(resolved).parents:
             continue
-        runner.extend(['--ro-bind', '/dev/null', str(key)])
+        if not Path(resolved).is_file():
+            raise RuntimeError('Configured isolated-execution mask is not a regular file: ' + resolved)
+        if resolved not in masked_paths:
+            runner.extend(['--ro-bind', '/dev/null', resolved])
+            masked_paths.append(resolved)
     runner.extend(['--', *runtime_command])
 
     # Do not leak Linear, Codex, or signer configuration through the inherited environment.
@@ -370,17 +430,39 @@ def _run_isolated(argv, cwd, signer_keys, extra_mask_paths=None, log=None):
         'LANG': os.environ.get('LANG', 'C.UTF-8'),
         'LC_ALL': os.environ.get('LC_ALL', 'C.UTF-8'),
     }
-    if os.environ.get('JAVA_HOME'):
-        safe_env['JAVA_HOME'] = os.environ['JAVA_HOME']
+    for name in ('CLJ_TOOLS_JAR', 'CLJ_CONFIG', 'GITLIBS', 'CLOJURE_CLI_LOCAL_REPO', 'JAVA_HOME'):
+        value = os.environ.get(name)
+        if not value:
+            continue
+        expanded = Path(os.path.expandvars(value)).expanduser()
+        # The inner namespace hides /home. Forward only toolchain paths that
+        # remain visible through the read-only host root.
+        if expanded.is_absolute() and (expanded == Path('/home') or Path('/home') in expanded.parents):
+            continue
+        safe_env[name] = value
+    timeout = int(os.environ.get('SYMPHONY_ISOLATED_TIMEOUT_SECONDS', '3600'))
+    if timeout < 1:
+        raise RuntimeError('SYMPHONY_ISOLATED_TIMEOUT_SECONDS must be positive')
+    output_limit = 1024 * 1024
     started = time.time_ns()
-    result = subprocess.run(runner, cwd=working, env=safe_env, text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    finished = time.time_ns()
-    output = result.stdout or ''
+    with tempfile.TemporaryFile(prefix='symphony-execution-output-') as output_file:
+        try:
+            result = subprocess.run(runner, cwd=working, env=safe_env,
+                                    stdout=output_file, stderr=subprocess.STDOUT, timeout=timeout)
+            exit_code = result.returncode
+        except subprocess.TimeoutExpired:
+            exit_code = 124
+        finished = time.time_ns()
+        size = output_file.tell()
+        output_file.seek(max(0, size - output_limit))
+        output = output_file.read().decode(errors='replace')
+    truncated = size > output_limit
+    if truncated:
+        output = f'[output truncated to the final {output_limit} bytes]\n' + output
     if log is not None:
         with open(log, 'a', encoding='utf-8') as stream:
             stream.write('$ ' + shlex.join(command) + ' [isolated with Bubblewrap]'
-                         + f'\nexit={result.returncode}\n')
+                         + f'\nexit={exit_code}\n')
     return {
         'schema': 'symphony.command-execution.v1',
         'configured_argv': command,
@@ -392,8 +474,9 @@ def _run_isolated(argv, cwd, signer_keys, extra_mask_paths=None, log=None):
         'cwd': str(working),
         'started_at_unix_ns': started,
         'finished_at_unix_ns': finished,
-        'exit_code': result.returncode,
+        'exit_code': exit_code,
         'output': output,
+        'output_truncated': truncated,
     }
 
 
@@ -796,6 +879,23 @@ def pending_dir(repo_name):
     return STAGE_ROOT / 'pending' / repo_name
 
 
+def staging_lock_path(repo_name, staging):
+    lock_name = 'agent-' + re.sub(r'[^a-z0-9]+', '-', (repo_name + '-' + staging).lower()) + '.lock'
+    STAGE_ROOT.mkdir(parents=True, exist_ok=True)
+    return STAGE_ROOT / lock_name
+
+
+@contextmanager
+def staging_lock(repo_name, staging, held_lock=None):
+    """Hold the lane lock, or reuse the caller's already-held descriptor."""
+    if held_lock is not None:
+        yield held_lock
+        return
+    with open(staging_lock_path(repo_name, staging), 'a+', encoding='utf-8') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield lock
+
+
 def linear_issue_for(identifier):
     global ISSUE
     previous = ISSUE
@@ -841,7 +941,7 @@ def list_pending(repo_name):
     print(json.dumps({'repo': repo_name, 'pending': records}, indent=2))
 
 
-def qualify_pending(repo_name, selected_issues, automatic=False):
+def qualify_pending(repo_name, selected_issues, automatic=False, held_lock=None):
     """Run the full gate once on a compatible batch, then advance trusted staging."""
     if not selected_issues:
         raise RuntimeError('Select one or more explicitly compatible pending issues')
@@ -905,13 +1005,30 @@ def qualify_pending(repo_name, selected_issues, automatic=False):
                      f"{record['base_sha']}..{record['candidate_sha']}"]).splitlines()
         if files != record['changed_paths'] or not files or any(not path_allowed(path, allowed) for path in files):
             raise RuntimeError(f'{issue_id} changed paths or configured scope differ from the queued candidate')
-        profile = candidate_qualification_profile(repo_doc, files) if repo_name == 'prf' else None
-        if record.get('qualification_profile') is not None and profile != record.get('qualification_profile'):
-            raise RuntimeError(f'{issue_id} qualification profile or policy digest changed after review')
-        record['_resolved_qualification_profile'] = profile or record.get('qualification_profile')
-        if automatic and (not profile or not profile.get('automated_source_staging')):
-            profile_id = profile.get('profile_id') if profile else 'missing'
-            raise RuntimeError(f'{issue_id} profile {profile_id} does not permit automatic staging')
+        stored_profile = record.get('qualification_profile')
+        if stored_profile is not None and not isinstance(stored_profile, dict):
+            raise RuntimeError(f'{issue_id} pending qualification profile is malformed')
+        profile = None
+        if repo_name == 'prf':
+            if automatic:
+                if stored_profile is None:
+                    raise RuntimeError(f'{issue_id} automatic staging requires the profile pinned during review')
+                profile = candidate_qualification_profile(repo_doc, files)
+                if not profile.get('automated_source_staging'):
+                    raise RuntimeError(f'{issue_id} profile {profile.get("profile_id")} does not permit automatic staging')
+                if profile != stored_profile:
+                    raise RuntimeError(f'{issue_id} qualification profile or policy digest changed after review')
+            elif stored_profile is not None:
+                # Manual batch qualification may proceed from the exact pinned
+                # profile even when the automatic policy root is unavailable.
+                try:
+                    profile = candidate_qualification_profile(repo_doc, files)
+                except RuntimeError:
+                    profile = stored_profile
+                else:
+                    if profile != stored_profile:
+                        raise RuntimeError(f'{issue_id} qualification profile or policy digest changed after review')
+        record['_resolved_qualification_profile'] = profile
     path_owners = {}
     for record in pending:
         for changed_path in record['changed_paths']:
@@ -920,7 +1037,7 @@ def qualify_pending(repo_name, selected_issues, automatic=False):
     if overlaps:
         raise RuntimeError('Batch candidates overlap; select a compatible subset: ' + json.dumps(overlaps, sort_keys=True))
 
-    routine_source_mode = any(
+    routine_source_mode = automatic or any(
         (record.get('_resolved_qualification_profile') or {}).get('profile_id') == 'routine-source'
         for record in pending
     )
@@ -933,10 +1050,8 @@ def qualify_pending(repo_name, selected_issues, automatic=False):
     cfg['scopes'] = cfg.get('issues', {})
     repo = Path(cfg['jj_repo']).expanduser().resolve()
     staging = cfg['staging_bookmark']
-    lock_name = 'agent-' + re.sub(r'[^a-z0-9]+', '-', (repo_name + '-' + staging).lower()) + '.lock'
     STAGE_ROOT.mkdir(parents=True, exist_ok=True)
-    with open(STAGE_ROOT / lock_name, 'a+', encoding='utf-8') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with staging_lock(repo_name, staging, held_lock):
         if any(not record['path'].is_file() for record in pending):
             raise RuntimeError('Pending queue changed while waiting for the staging lock; inspect and retry')
         old = jj_commit(repo, staging)
@@ -947,9 +1062,9 @@ def qualify_pending(repo_name, selected_issues, automatic=False):
             if live_issue['state']['name'] != 'In Review':
                 raise RuntimeError(f'{issue_id} is no longer In Review')
             if automatic:
-                profile = candidate_qualification_profile(repo_doc, record['changed_paths'])
-                if profile != record.get('qualification_profile') or not profile.get('automated_source_staging'):
-                    raise RuntimeError(f'{issue_id} qualification policy changed or no longer permits automatic staging')
+                profile = record.get('_resolved_qualification_profile')
+                if not profile or not profile.get('automated_source_staging'):
+                    raise RuntimeError(f'{issue_id} qualification policy no longer permits automatic staging')
             stage_eligibility(issue_id, old, require_receipts=automatic or routine_source_mode)
             producer = Path(record['producer'])
             current = run(['git', '-C', str(producer), 'rev-parse', 'refs/heads/' + record['bookmark']])
@@ -1180,10 +1295,17 @@ def process(decision_path, dry_run=False, manual_apply=False, local=False):
     disallowed = [path for path in files if not path_allowed(path, allowed_paths)]
     if not files or disallowed:
         raise RuntimeError(f'Candidate changed outside the approved paths for {ISSUE}: '+repr(disallowed or files))
-    auto_qualify = bool(repo_cfg.get('auto_qualify_single_candidate', False))
-    qualification_profile = candidate_qualification_profile(repo_cfg, files) if auto_qualify else None
-    if auto_qualify and not qualification_profile.get('automated_source_staging'):
-        raise RuntimeError(f'Profile {qualification_profile.get("profile_id")} does not permit automated staging')
+    auto_configured = bool(repo_cfg.get('auto_qualify_single_candidate', False))
+    automatic_enabled = auto_configured and not local
+    qualification_profile = None
+    if automatic_enabled:
+        # Policy/configuration failures stop here. An unclassifiable candidate
+        # must never silently fall back to host execution or automatic staging.
+        qualification_profile = candidate_qualification_profile(repo_cfg, files)
+    auto_qualify = bool(
+        automatic_enabled and qualification_profile
+        and qualification_profile.get('automated_source_staging')
+    )
     stack = git_stack(PRODUCER, base, candidate, allowed_paths)
     if not local:
         issue = linear_issue()
@@ -1195,10 +1317,7 @@ def process(decision_path, dry_run=False, manual_apply=False, local=False):
         validation = full_validation
     else:
         validation = repo_cfg.get('candidate_validation') or [['bb', 'backstop:fast']]
-    lock_name = 'agent-' + re.sub(r'[^a-z0-9]+', '-', (repo_cfg['name'] + '-' + staging).lower()) + '.lock'
-    STAGE_ROOT.mkdir(parents=True,exist_ok=True)
-    with open(STAGE_ROOT/lock_name,'a+',encoding='utf-8') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
+    with staging_lock(repo_cfg['name'], staging) as lock:
         if not local:
             issue = linear_issue()
             if issue['state']['name'] != 'In Review':
@@ -1269,6 +1388,51 @@ def process(decision_path, dry_run=False, manual_apply=False, local=False):
                     stack = prior.get('candidate_commits', stack)
                     stage_log = Path(prior.get('log', str(stage_log)))
         else:
+            if automatic_enabled and dry_run:
+                print(json.dumps({
+                    'dry_run': True,
+                    'issue': ISSUE,
+                    'repo': repo_cfg['name'],
+                    'candidate_sha': candidate,
+                    'base_sha': base,
+                    'candidate_commits': stack,
+                    'qualification_profile': qualification_profile,
+                    'would_auto_qualify': auto_qualify,
+                    'bookmark_updated': False,
+                    'linear_updated': False,
+                }, indent=2))
+                return
+            if automatic_enabled and not local:
+                pending_record = {
+                    'schema': 'symphony-pending-stage.v1',
+                    'issue': ISSUE,
+                    'repo': repo_cfg['name'],
+                    'decision_path': str(decision_path),
+                    'review_decision_sha256': hashlib.sha256(decision_path.read_bytes()).hexdigest(),
+                    'candidate_sha': candidate,
+                    'base_sha': base,
+                    'bookmark': BOOKMARK,
+                    'producer': str(PRODUCER),
+                    'changed_paths': files,
+                    'qualification_profile': qualification_profile,
+                    'candidate_commits': stack,
+                    'reviewed_tests': document['reviewed_tests'],
+                    'staging_tip_at_screen': old,
+                    'queued_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                    'fast_validation': [],
+                    'fast_validation_log': None,
+                }
+                pending_path = write_pending_candidate(pending_record)
+                if auto_qualify:
+                    linear_comment(issue['id'], f'Independent review accepted exact candidate {candidate}. It is queued for isolated candidate checks, signed routine staging, full validation, and the staging audit; no staging bookmark has moved yet.')
+                    qualify_pending(repo_cfg['name'], [ISSUE], automatic=True, held_lock=lock)
+                else:
+                    reason = 'the pinned profile does not permit automatic staging'
+                    linear_comment(issue['id'], f'Review approved and queued for operator-selected batch qualification because {reason}. Candidate {candidate} has not advanced {staging} and has no accepted staging receipt. Pending record: {pending_path}.')
+                    print(json.dumps({'status': 'pending-full-qualification', 'issue': ISSUE,
+                                      'repo': repo_cfg['name'], 'candidate_sha': candidate,
+                                      'staging_tip': old, 'pending_record': str(pending_path)}, indent=2))
+                return
             # Prefer a checked fast-forward when staging is an ancestor of the
             # accepted stack. Otherwise use a history-preserving merge commit.
             staging_in_candidate = jj(repo,'log','--no-graph','-r',f'({staging}) & ancestors({rev})','-T','commit_id')
@@ -1312,35 +1476,6 @@ def process(decision_path, dry_run=False, manual_apply=False, local=False):
                     if dry_run:
                         print(f'Dry-run validation log: {stage_log}', file=sys.stderr)
                     raise
-            if not local and not dry_run and repo_cfg['name'] == 'prf' and REPO_CONFIG_PATH is not None:
-                pending_record = {
-                    'schema': 'symphony-pending-stage.v1',
-                    'issue': ISSUE,
-                    'repo': repo_cfg['name'],
-                    'decision_path': str(decision_path),
-                    'review_decision_sha256': hashlib.sha256(decision_path.read_bytes()).hexdigest(),
-                    'candidate_sha': candidate,
-                    'base_sha': base,
-                    'bookmark': BOOKMARK,
-                    'producer': str(PRODUCER),
-                    'changed_paths': files,
-                    'qualification_profile': qualification_profile,
-                    'candidate_commits': stack,
-                    'reviewed_tests': document['reviewed_tests'],
-                    'staging_tip_at_screen': old,
-                    'fast_validation': [' '.join(str(x) for x in c) for c in validation],
-                    'fast_validation_log': str(stage_log),
-                }
-                pending_path = write_pending_candidate(pending_record)
-                if auto_qualify:
-                    linear_comment(issue['id'], f'Independent review and fast checks passed for {candidate}. The pinned qualification profile permits automatic staging; full validation, dependency receipts and the staging audit are now being checked. The staging bookmark has not moved yet.')
-                    qualify_pending(repo_cfg['name'], [ISSUE], automatic=True)
-                    return
-                linear_comment(issue['id'], f'Review approved and fast candidate checks passed. Candidate {candidate} is queued for batched full staging qualification. It has not advanced {staging}, has no accepted staging receipt, and does not unlock dependent issues. Pending record: {pending_path}.')
-                print(json.dumps({'status': 'pending-full-qualification', 'issue': ISSUE,
-                                  'repo': repo_cfg['name'], 'candidate_sha': candidate,
-                                  'staging_tip': old, 'pending_record': str(pending_path)}, indent=2))
-                return
             if not dry_run:
                 audit = maybe_audit(repo, candidate, old, before_tests, validated_tree, target, stage_log)
             if dry_run:
@@ -1459,6 +1594,19 @@ if __name__ == '__main__':
                 print('Composed settlement fixture:', fixture, 'exists:', fixture.is_file())
                 if not evm_root.is_dir() or not fixture.is_file():
                     raise RuntimeError('PRF_EVM_ROOT or composed settlement manifest is missing')
+            if cfg.get('auto_qualify_single_candidate'):
+                if shutil.which('bwrap') is None:
+                    raise RuntimeError('bwrap is required for automatic staging')
+                if not Path('/workspace').is_dir():
+                    raise RuntimeError(
+                        'Automatic staging requires a host /workspace mountpoint'
+                    )
+                profile = candidate_qualification_profile(cfg, [])
+                signing = _routine_signing_config()
+                print('Automatic qualification profile:', profile.get('profile_id'))
+                print('Automatic policy SHA-256:', profile.get('policy_sha256'))
+                print('Routine signing principals:', signing['coder_principal'],
+                      signing['reviewer_principal'], signing['stager_principal'])
             print('LINEAR_API_KEY present:', bool(os.environ.get('LINEAR_API_KEY')))
             print('Preflight read-only; no bookmark, issue, remote or working tree was changed')
         except Exception as e:

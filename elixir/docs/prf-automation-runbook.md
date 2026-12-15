@@ -26,8 +26,10 @@ writers must not move the other lane's bookmark.
    `./symphony reviewer`. The launcher runs the configured preflight and acquires the lane lock
    before starting Symphony; a failed preflight stops launch.
 3. Coding hands off a committed candidate in Linear `In Review`. The reviewer independently checks
-   that exact candidate. An approved decision is fast-screened by the host and added to the pending
-   queue; it does not yet change `symphony-staging` or mark the issue Done.
+   that exact candidate. An approved decision is recorded in the pending queue before the host runs
+   any candidate-controlled command; it does not yet change `symphony-staging` or mark the issue
+   Done. Automatic `routine-source` candidates go directly to isolated qualification, while
+   higher-risk profiles remain queued for operator-selected batch qualification.
 4. Inspect current lane activity with `./scripts/agents-status`. A completed worker invocation is
    not evidence that an issue passed review or staging.
 
@@ -43,10 +45,10 @@ merge service is needed. Give it a bounded task such as:
 > documented qualification command and verify its batch record and receipts before proceeding.
 > Assemble the explicitly selected staging histories against the current `integration` target,
 > resolve no conflicts by guessing, run the configured full validation on the exact assembled tree,
-> and retain the required digest-bound evidence. Run the configured stability check, create a fresh
-> integration-review issue with the required labels and state, then prepare its manifest. Obtain
-> the required one-use promoter authorization for that exact candidate and current target before
-> routing the issue through the existing integration-reviewer lane. If that authorization is
+> and retain the required digest-bound evidence. Capture the pre-review staging-stability snapshot,
+> create a fresh integration-review issue with the required labels and state, then prepare its
+> manifest. Consume a fresh one-use promoter challenge with `symphony_integration_review.py authorize`
+> before routing the issue through the existing integration-reviewer lane. If that authorization is
 > unavailable, stop before routing and report the handoff needed. Otherwise monitor the host result.
 > If review requests code changes, preserve the decision and evidence, create a linked coding repair
 > issue in the affected PRF project with the `symphony-pilot` label, exact findings, and acceptance
@@ -96,19 +98,29 @@ and per-candidate receipts. Linear issues move to Done only after accepted stagi
 written. This is **operator-selected batch qualification**, not automatic merge-per-issue.
 
 Automatic `routine-source` staging additionally requires the host signing settings from
-`.env.example`. The host reruns configured candidate checks on the reviewed source commit and full
-validation on the combined staging tree inside Bubblewrap, records one digest-bound execution
-artifact per command, and passes those receipts to `prf-dev routine stage`. The signed routine
-record is verified against the exact staging result before the staging bookmark moves and again
-afterward. Missing signer configuration, an unavailable Bubblewrap namespace, failed validation,
-or a changed tree blocks staging. The sandbox receives no inherited Symphony credentials, hides
-host `/home`, provides private disposable `/tmp` and `/run` scratch filesystems, mounts the candidate
-workspace as its only writable host-backed project path at `/workspace`, mounts the invoked check
-executable read-only, and masks configured host credential files outside the hidden home. The signed
-artifact records configured and executed argv, runner argv, exit status,
-timestamps, output, and the exact tree tested; it is host evidence, not cryptographic process
-attestation. Production use still requires independent verification of the deployed launcher and
-host boundary.
+`.env.example`. The host first records the pending candidate, then runs configured candidate checks
+on the reviewed source commit, formatting, and full validation on the combined staging tree inside
+Bubblewrap, records one digest-bound execution artifact per command, and passes those receipts to
+`prf-dev routine stage`. The signed routine record is verified against the exact staging result
+before the staging bookmark moves and again afterward. Missing signer configuration, an unavailable
+Bubblewrap namespace, failed validation, or a changed tree blocks staging. The sandbox receives no
+inherited Symphony credentials, hides host `/home`, provides private disposable `/tmp` and `/run`
+scratch filesystems, mounts the candidate workspace as its only writable host-backed project path at
+`/workspace`, mounts the invoked check executable read-only, and masks configured host credential
+files outside the hidden home. The host must provide the `/workspace` mountpoint (normally through
+its image or launcher) and any toolchain caches outside the hidden home. For Clojure checks, set
+`CLJ_TOOLS_JAR`, `CLJ_CONFIG` (with a `deps.edn` pointing `:mvn/local-repo` at the provisioned cache),
+and `GITLIBS` to those host paths; the reduced environment forwards them. The signed artifact records
+configured and executed argv, runner argv, exit status, timestamps, output, and the exact tree
+tested; it is host evidence, not cryptographic process attestation. Production use still requires
+independent verification of the deployed launcher and host boundary.
+
+The qualification policy root, module SHA-256, and profile-set SHA-256 must be configured together.
+The host verifies both digests before loading the module; an unpinned or changed policy fails closed
+and does not fall back to host execution. Compute the pins with
+`sha256sum "$PRF_DEV_QUALIFICATION_POLICY_ROOT/src/prf_dev/qualification.py" "$PRF_DEV_QUALIFICATION_POLICY_ROOT/policies/qualification-profiles.v1.json"`.
+Profiles that do not permit automatic staging remain queued for operator-selected batch
+qualification.
 
 If conflict or validation fails, the pending records remain and staging is not advanced. Preserve
 the logs and workspaces, resolve the underlying issue, and require a new reviewed candidate when
@@ -152,13 +164,28 @@ command, each with `status: passed`, the exact candidate tree, the command strin
 path outside the checkout, and that log's SHA-256. The reviewer host rechecks those files and
 digests immediately before promotion.
 
-Before routing the integration-review issue, obtain the separate one-use integration-promoter
-authorization for the exact candidate and current `integration` target. The independent reviewer
-does not authorize promotion. Configure the host-only `PRF_DEV_INTEGRATION_*` paths in `.env`; keep
-the decrypted response and challenge state outside all agent/reviewer workspaces. For example:
-Also set `PRF_DEV_INTEGRATION_STABILITY_REPORT` to the successful stability-check report captured
-after review and qualification. The after-run hook requires that report and the separate promoter
-authorization; absent either one, it retains the decision and blocks promotion.
+Pin the candidate, target, and qualification record in an immutable host manifest first:
+
+```bash
+python3 "$SYMPHONY_ELIXIR_ROOT/scripts/symphony_integration_review.py" prepare \
+  --repo "$PRF_JJ_REPO" \
+  --issue PRO-900 \
+  --source-commit <assembled-candidate-commit> \
+  --target-ref integration \
+  --staging-record /path/to/aggregate-staging-admission.json \
+  --issues PRO-123 PRO-124
+```
+
+Capture the staging-stability snapshot before routing, using the same staging refs and a quiet
+window of at least 600 seconds. The after-run hook waits for any remaining portion of that window
+(up to `SYMPHONY_STABILITY_WAIT_SECONDS`, default 600) and then writes a fresh report, so the report
+does not expire during a long review. If the staging refs change while it waits, the generated
+report is blocked and promotion stops.
+
+Then obtain the separate one-use integration-promoter authorization. The independent reviewer does
+not authorize promotion. Configure the host-only `PRF_DEV_INTEGRATION_*` paths in `.env`; keep the
+challenge, decrypted response, and challenge state outside all agent/reviewer workspaces. For
+example:
 
 ```bash
 "$PRF_DEV_BIN" routine agent-challenge \
@@ -174,25 +201,20 @@ authorization; absent either one, it retains the decision and blocks promotion.
 ```
 
 Complete the configured agent challenge and place its decrypted response at
-`$PRF_DEV_INTEGRATION_AGENT_AUTH_RESPONSE` before the reviewer after-run hook processes approval.
-The host consumes the response once and binds it again to the prepared source tree and target commit
-before promotion. If preflight or promotion becomes stale after consumption, reconcile the retained
-records and issue a new challenge for a fresh candidate/target; never reuse the response.
+`$PRF_DEV_INTEGRATION_AGENT_AUTH_RESPONSE`. Immediately consume it into a retained, candidate-bound
+authorization record before routing; this avoids the short challenge TTL expiring during the review:
 
 ```bash
-python3 "$SYMPHONY_ELIXIR_ROOT/scripts/symphony_integration_review.py" prepare \
+python3 "$SYMPHONY_ELIXIR_ROOT/scripts/symphony_integration_review.py" authorize \
   --repo "$PRF_JJ_REPO" \
-  --issue PRO-900 \
-  --source-commit <assembled-candidate-commit> \
-  --target-ref integration \
-  --staging-record /path/to/aggregate-staging-admission.json \
-  --issues PRO-123 PRO-124
+  --issue PRO-900
 ```
 
 Use a new integration-review issue ID for each attempt. The command rejects a candidate that does
 not descend from current `integration`, records its exact tree and ordered commit range, and refuses
-to overwrite an existing manifest. Route that issue to the `integration-reviewer` role with both
-`symphony-integration` and `symphony-integration-review` labels in `In Review`:
+to overwrite an existing manifest or authorization record. Route that issue to the
+`integration-reviewer` role with both `symphony-integration` and `symphony-integration-review` labels
+in `In Review`:
 
 ```bash
 ./symphony integration-reviewer
@@ -201,11 +223,12 @@ to overwrite an existing manifest. Route that issue to the `integration-reviewer
 The reviewer can read the pinned candidate from JJ but cannot modify it, update Linear, or move
 bookmarks. The host `before_run` hook rechecks the candidate, integration target, and qualification
 digest. On approval, `after_run` writes the formal `prf-dev.integration-review.v1` record and raw
-decision, builds the aggregate admission, and runs `prf-dev` preflight, conditional promotion, and
-verification. It moves only the local `integration` bookmark after all checks pass, then marks the
-integration-review issue Done. Publishing `main` remains a separate authorized action. A rejected
-review does not produce approval evidence; the host moves the review issue to Todo and retains its
-findings. Do not rerun the model against that retained decision. For actionable code findings, the
+decision, builds the aggregate admission, consumes the retained pre-routing promoter authorization,
+refreshes the stability report from the pre-review snapshot, and runs `prf-dev` preflight,
+conditional promotion, and verification. It moves only the local `integration` bookmark after all
+checks pass, then marks the integration-review issue Done. Publishing `main` remains a separate
+authorized action. A rejected review does not produce approval evidence; the host moves the review
+issue to Todo and retains its findings. Do not rerun the model against that retained decision. For actionable code findings, the
 Codex operator creates a linked repair issue in Todo in the affected PRF project with the
 `symphony-pilot` label, exact finding, affected source issue(s), candidate/tree identity, and
 acceptance checks. The normal coding and review lanes process that issue. Only after the repair

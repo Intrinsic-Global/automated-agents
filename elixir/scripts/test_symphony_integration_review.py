@@ -60,6 +60,7 @@ class IntegrationReviewHandoffTest(unittest.TestCase):
         snapshot = staging_stability_snapshot(JJRepository(self.repo), observed_at=now - 601)
         snapshot_path = self.root / "staging-stability-snapshot.json"
         snapshot_path.write_text(json.dumps(snapshot), encoding="utf-8")
+        self.stability_snapshot_path = snapshot_path
         self.stability_path = self.root / "staging-stability-check.json"
         stability = check_staging_stability(JJRepository(self.repo), snapshot_path, now=now)
         self.stability_path.write_text(json.dumps(stability), encoding="utf-8")
@@ -94,6 +95,156 @@ class IntegrationReviewHandoffTest(unittest.TestCase):
             issue=self.issue, repo=self.repo, source_commit=self.source, target_ref="integration",
             issues=issues, staging_record=stage_path, review_root=self.review_root,
         ))
+
+    def decision_document(self, manifest, status="approved", findings=None):
+        return {
+            "schema": "symphony.integration-review-decision.v1", "status": status,
+            "source_commit": manifest["source_commit"], "target_commit": manifest["target_commit"],
+            "source_tree": manifest["source_tree"], "target_tree": manifest["target_tree"],
+            "reviewed_commits": manifest["reviewed_commits"], "reviewer": "symphony-integration-reviewer",
+            "issues": manifest["issues"], "findings": findings or [],
+        }
+
+    def authorization_document(self, manifest):
+        return {
+            "schema": "prf-dev.interactive-agent-authentication.v1",
+            "status": "authenticated", "principal": "agent-c-staging",
+            "workspace_id": "agent-c-staging",
+            "role": "integration-promoter", "repository_id": "protocol-robustness-framework",
+            "source_ref": manifest["source_commit"],
+            "commit": manifest["source_commit"], "tree": manifest["source_tree"],
+            "target_ref": "integration", "target_commit": manifest["target_commit"],
+            "trust_policy_root": "sha256:" + "f" * 64,
+            "challenge_id": "test-challenge", "consumed_at": int(time.time()),
+        }
+
+    def write_decision(self, directory, manifest, status="approved", findings=None):
+        path = Path(directory) / "review-decision.json"
+        path.write_text(json.dumps(self.decision_document(manifest, status, findings)), encoding="utf-8")
+        return path
+
+    def authorize_record(self, manifest, authorization, with_snapshot=False):
+        env = {
+            "PRF_DEV_ROOT": str(PRF_DEV_ROOT),
+            "PRF_DEV_INTEGRATION_REPOSITORY_ID": "protocol-robustness-framework",
+            "PRF_DEV_INTEGRATION_AGENT_TRUST_POLICY": str(self.root / "trust.json"),
+            "PRF_DEV_INTEGRATION_AGENT_AUTH_STATE": str(self.root / "auth-state.json"),
+            "PRF_DEV_INTEGRATION_AGENT_AUTH_RESPONSE": str(self.root / "auth-response.json"),
+        }
+        if with_snapshot:
+            env["PRF_DEV_INTEGRATION_STABILITY_SNAPSHOT"] = str(self.stability_snapshot_path)
+        with patch.dict(os.environ, env, clear=False), \
+                patch("prf_dev.agent_auth.verify_response", return_value=authorization) as verify_auth:
+            authorized = review.authorize(Namespace(
+                issue=self.issue, repo=self.repo, review_root=self.review_root,
+            ))
+        return authorized, verify_auth
+
+    def test_pre_routing_promoter_authorization_is_retained_for_the_review(self):
+        self.prepare(["PRO-101"])
+        manifest = self.manifest()
+        authorization = self.authorization_document(manifest)
+        with patch.dict(os.environ, {
+            "PRF_DEV_ROOT": str(PRF_DEV_ROOT),
+            "PRF_DEV_INTEGRATION_REPOSITORY_ID": "protocol-robustness-framework",
+            "PRF_DEV_INTEGRATION_STABILITY_SNAPSHOT": str(self.stability_snapshot_path),
+            "PRF_DEV_INTEGRATION_AGENT_TRUST_POLICY": str(self.root / "trust.json"),
+            "PRF_DEV_INTEGRATION_AGENT_AUTH_STATE": str(self.root / "auth-state.json"),
+            "PRF_DEV_INTEGRATION_AGENT_AUTH_RESPONSE": str(self.root / "auth-response.json"),
+        }), patch("prf_dev.agent_auth.verify_response", return_value=authorization) as verify_auth:
+            authorized = review.authorize(Namespace(
+                issue=self.issue, repo=self.repo, review_root=self.review_root,
+            ))
+        self.assertEqual("authorized", authorized["status"])
+        self.assertTrue(Path(authorized["authorization_record"]).is_file())
+        self.assertTrue(Path(authorized["stability_snapshot"]).is_file())
+        verify_auth.assert_called_once()
+
+        decision_path = self.write_decision(self.root, manifest)
+        with patch.dict(os.environ, {
+            "SYMPHONY_REVIEWER_ID": "symphony-integration-reviewer",
+            "PRF_DEV_ROOT": str(PRF_DEV_ROOT),
+            "PRF_DEV_INTEGRATION_STABILITY_REPORT": str(self.root / "missing-report.json"),
+        }, clear=False), patch(
+            "symphony_integration_review.transition_review_issue_to_state", return_value="done"
+        ), patch(
+            "prf_dev.agent_auth.verify_response",
+            side_effect=AssertionError("pre-routing authorization should be reused"),
+        ):
+            for name in ("PRF_DEV_INTEGRATION_REPOSITORY_ID", "PRF_DEV_INTEGRATION_AGENT_TRUST_POLICY",
+                         "PRF_DEV_INTEGRATION_AGENT_AUTH_STATE", "PRF_DEV_INTEGRATION_AGENT_AUTH_RESPONSE",
+                         "PRF_DEV_INTEGRATION_STABILITY_SNAPSHOT"):
+                os.environ.pop(name, None)
+            result = review.record(Namespace(
+                issue=self.issue, repo=self.repo, review_root=self.review_root, decision=decision_path,
+            ))
+        self.assertEqual("promoted", result["promotion_status"], result)
+        self.assertEqual(authorized["authorization_record"], result["promotion_authorization_record"])
+
+    def test_staging_record_race_cannot_substitute_unpinned_bytes(self):
+        self.prepare(["PRO-101"])
+        manifest = self.manifest()
+        decision_path = self.write_decision(self.root, manifest)
+        authorization = self.authorization_document(manifest)
+        self.authorize_record(manifest, authorization)
+        original_validate = review.validate_staging_record
+        mutated = [False]
+
+        def mutate_after_read(path, manifest_arg, payload=None):
+            result = original_validate(path, manifest_arg, payload)
+            if payload is not None and not mutated[0]:
+                mutated[0] = True
+                path.write_text('{"changed":"after-pinned-read"}\n', encoding="utf-8")
+            return result
+
+        with patch.dict(os.environ, {
+            "SYMPHONY_REVIEWER_ID": "symphony-integration-reviewer",
+            "PRF_DEV_ROOT": str(PRF_DEV_ROOT),
+            "PRF_DEV_INTEGRATION_STABILITY_REPORT": str(self.stability_path),
+        }), patch(
+            "symphony_integration_review.transition_review_issue_to_state", return_value="todo"
+        ), patch.object(review, "validate_staging_record", side_effect=mutate_after_read):
+            result = review.record(Namespace(
+                issue=self.issue, repo=self.repo, review_root=self.review_root, decision=decision_path,
+            ))
+        self.assertTrue(mutated[0])
+        self.assertEqual("blocked", result["promotion_status"], result)
+        self.assertEqual(self.target, review.resolve(self.repo, "integration"))
+        self.assertTrue(Path(result["admission_record"]).is_file())
+
+    def test_stability_snapshot_produces_a_fresh_promotion_report(self):
+        self.prepare(["PRO-101"])
+        manifest = self.manifest()
+        decision_path = self.write_decision(self.root, manifest)
+        authorization = self.authorization_document(manifest)
+        self.authorize_record(manifest, authorization, with_snapshot=True)
+        with patch.dict(os.environ, {
+            "SYMPHONY_REVIEWER_ID": "symphony-integration-reviewer",
+            "PRF_DEV_ROOT": str(PRF_DEV_ROOT),
+            "PRF_DEV_INTEGRATION_STABILITY_REPORT": str(self.root / "missing-report.json"),
+        }), patch(
+            "symphony_integration_review.transition_review_issue_to_state", return_value="done"
+        ):
+            result = review.record(Namespace(
+                issue=self.issue, repo=self.repo, review_root=self.review_root, decision=decision_path,
+            ))
+        self.assertEqual("promoted", result["promotion_status"], result)
+        stability_path = self.review_root / "promotions" / f"{self.issue}-stability.json"
+        self.assertEqual("stable", json_load(stability_path)["status"])
+
+    def test_stability_waits_only_for_the_remaining_quiet_window(self):
+        snapshot = self.root / "wait-snapshot.json"
+        snapshot.write_text(json.dumps({"observed_at": 999_900}), encoding="utf-8")
+        with patch.object(review.time, "time", return_value=1_000_000), \
+                patch.object(review.time, "sleep") as sleep:
+            review._wait_for_stability_window(snapshot)
+        sleep.assert_called_once_with(500)
+
+        snapshot.write_text(json.dumps({"observed_at": 999_000}), encoding="utf-8")
+        with patch.object(review.time, "time", return_value=1_000_000), \
+                patch.object(review.time, "sleep") as sleep:
+            review._wait_for_stability_window(snapshot)
+        sleep.assert_not_called()
 
     def test_prepares_context_and_records_exact_aggregate_review(self):
         prepared = self.prepare(["PRO-101", "PRO-102"])
@@ -133,28 +284,33 @@ class IntegrationReviewHandoffTest(unittest.TestCase):
         decision_path = workspace / "review-decision.json"
         decision_path.write_text(json.dumps(decision), encoding="utf-8")
         authorization = {
+            "schema": "prf-dev.interactive-agent-authentication.v1",
             "status": "authenticated", "principal": "agent-c-staging",
+            "workspace_id": "agent-c-staging",
             "role": "integration-promoter", "repository_id": "protocol-robustness-framework",
+            "source_ref": manifest["source_commit"],
             "commit": manifest["source_commit"], "tree": manifest["source_tree"],
             "target_ref": "integration", "target_commit": manifest["target_commit"],
             "trust_policy_root": "sha256:" + "f" * 64,
             "challenge_id": "test-challenge", "consumed_at": int(time.time()),
         }
+        authorized, verify_auth = self.authorize_record(manifest, authorization)
         with patch.dict(os.environ, {
             "SYMPHONY_REVIEWER_ID": "symphony-integration-reviewer",
             "PRF_DEV_ROOT": str(PRF_DEV_ROOT),
-            "PRF_DEV_INTEGRATION_REPOSITORY_ID": "protocol-robustness-framework",
             "PRF_DEV_INTEGRATION_STABILITY_REPORT": str(self.stability_path),
-            "PRF_DEV_INTEGRATION_AGENT_TRUST_POLICY": str(self.root / "trust.json"),
-            "PRF_DEV_INTEGRATION_AGENT_AUTH_STATE": str(self.root / "auth-state.json"),
-            "PRF_DEV_INTEGRATION_AGENT_AUTH_RESPONSE": str(self.root / "auth-response.json"),
-        }), patch("prf_dev.agent_auth.verify_response", return_value=authorization) as verify_auth:
+        }), patch("symphony_integration_review.transition_review_issue_to_state", return_value="done"):
             result = review.record(Namespace(
                 issue=self.issue, repo=self.repo, review_root=self.review_root, decision=decision_path,
             ))
 
         verify_auth.assert_called_once()
         self.assertEqual("integration-promoter", verify_auth.call_args.kwargs["role"])
+        self.assertEqual(manifest["source_commit"], verify_auth.call_args.kwargs["ref"])
+        self.assertEqual("integration", verify_auth.call_args.kwargs["target_ref"])
+        self.assertEqual("protocol-robustness-framework", verify_auth.call_args.kwargs["repository_id"])
+        self.assertEqual("agent-c-staging", verify_auth.call_args.kwargs["workspace_id"])
+        self.assertEqual("authorized", authorized["status"])
         self.assertEqual("approved", result["status"])
         self.assertEqual("promoted", result["promotion_status"], result)
         record = json_load(Path(result["review_record"]))
@@ -186,6 +342,11 @@ class IntegrationReviewHandoffTest(unittest.TestCase):
             ))
         self.assertEqual("blocked", result["promotion_status"])
         self.assertEqual(self.target, review.resolve(self.repo, "integration"))
+        self.assertEqual(
+            "independent integration-promoter authorization is not configured",
+            result["reason"],
+        )
+        self.assertTrue(Path(result["admission_record"]).is_file())
 
     def test_prepare_and_context_accept_a_jj_workspace_path(self):
         workspace = self.root / "workspace"

@@ -135,6 +135,8 @@
         "fmt"
       ],
       "qualification_policy_root": "$PRF_DEV_QUALIFICATION_POLICY_ROOT",
+      "qualification_policy_module_sha256": "$PRF_DEV_QUALIFICATION_MODULE_SHA256",
+      "qualification_policy_sha256": "$PRF_DEV_QUALIFICATION_POLICY_SHA256",
       "auto_qualify_single_candidate": true
     },
     "prf-evm": {
