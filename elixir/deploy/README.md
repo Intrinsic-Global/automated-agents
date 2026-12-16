@@ -132,6 +132,14 @@ Configure the integration-promoter trust policy, challenge state/response paths,
 trusted authorization helper. The coordinator calls `symphony_integration_review.py
 authorize` before routing the review issue; the helper must write the decrypted response
 to `PRF_DEV_INTEGRATION_AGENT_AUTH_RESPONSE` without exposing it to candidate code.
+The supplied `symphony_promoter_auth.py` implements this contract: it issues a fresh
+one-use challenge, decrypts it with the host-only age identity configured by
+`SYMPHONY_PROMOTER_AGE_IDENTITY`, and atomically writes the response. Keep that identity
+on local EBS (for example `/data/symphony/state/private/`) and make its public
+recipient the one registered in the integration-promoter trust policy. Set
+`SYMPHONY_COORDINATOR_AUTH_COMMAND` to the helper path and
+`PRF_DEV_INTEGRATION_TARGET_REF` when the target is not `integration`. Every authorize
+attempt obtains a fresh challenge, so a consumed one-use verifier is never replayed.
 
 The coding lane's staging hook and the coordinator must share
 `PRF_DEV_CANDIDATE_REGISTRY`, `PRF_DEV_DISPOSITION_LEDGER`, and
@@ -143,12 +151,14 @@ commit point; the coordinator then reads those records through
 planning. A staging failure is recorded but does not block already-admitted
 unrelated candidates.
 
-Optionally set `SYMPHONY_COORDINATOR_REPAIR_COMMAND` to a trusted dispatcher that accepts
-a `symphony.repair-task.v1` JSON path. The coordinator writes the task for validation,
-conflict, review, or promotion blockers and invokes the dispatcher at most twice per
-failure lineage; the dispatcher should create the repair issue in the existing coding
-lane with the original scope and exact findings. Leave it empty to retain the task for
-manual or external dispatch.
+Set `SYMPHONY_COORDINATOR_REPAIR_COMMAND` to the supplied
+`symphony_repair_dispatch.py` to let the coding lane pick up repair findings. The
+dispatcher only reopens existing issues named by the bounded repair task: it posts the
+exact findings, removes `symphony-pilot-review`, preserves other labels, and moves the
+issue to In Progress (or Todo). It never creates issues, changes scope/policy, or
+approves work. Leave it empty to retain tasks for manual dispatch. Set
+`SYMPHONY_REVIEWER_ID=symphony-integration-reviewer` so promotion admission records the
+independent reviewer identity.
 
 Start with `SYMPHONY_COORDINATOR_APPLY=0` (the default). The coordinator performs the
 plan/assembly/isolated-validation steps, then prepares the review manifest when a

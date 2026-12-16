@@ -1275,14 +1275,19 @@ class Coordinator:
     def _step(self, state: dict[str, Any], name: str, action: Callable[[], None]) -> bool:
         try:
             action()
-            return state.get("status") != "blocked"
         except BlockedPhase as exc:
             self._block(state, name, exc.blockers)
+            return False
         except CoordinatorError as exc:
             self._block(state, name, [str(exc)])
+            return False
         except Exception as exc:  # fail closed with evidence, never silently continue
             self._block(state, name, [f"{type(exc).__name__}: {exc}"])
-        return False
+            return False
+        # The action completed without raising.  Do not use the state's
+        # previous status as the result: a resumed cycle may still carry the
+        # ``blocked`` marker from the attempt that is now being retried.
+        return True
 
     def _staging_advance_enabled(self) -> bool:
         return bool(
@@ -2438,7 +2443,7 @@ class Coordinator:
                 state["authorization_record"] = str(path)
                 return
             # Fall through and obtain a fresh authorization if the record is gone.
-        entry = self._begin_phase(state, "authorize")
+        self._begin_phase(state, "authorize")
         authorization_path = self._authorization_path(state)
         if authorization_path.exists() or authorization_path.is_symlink():
             self._validate_authorization_record(state, authorization_path)
@@ -2472,24 +2477,24 @@ class Coordinator:
                     "SYMPHONY_COORDINATOR_AUTH_COMMAND", ""
                 ).strip()
         if helper:
-            if not entry.get("helper_complete"):
-                assembly = self._load_assembly(state)
-                cycle_plan = state.get("cycle_plan") or assembly.get("plan") or {}
-                target = (cycle_plan.get("snapshots") or {}).get("integration") or {}
-                helper_argv = [
-                    *shlex.split(helper),
-                    str(self.repo),
-                    state["review_issue"],
-                    assembly["commit"],
-                    target["commit"],
-                ]
-                result = self._run(
-                    state, "authorize", helper_argv, cwd=self.repo, env=self._auth_child_env()
-                )
-                if result.returncode != 0:
-                    raise BlockedPhase([f"trusted authorization helper failed: {self._result_detail(result)}"])
-                entry["helper_complete"] = True
-                self._save(state)
+            assembly = self._load_assembly(state)
+            cycle_plan = state.get("cycle_plan") or assembly.get("plan") or {}
+            target = (cycle_plan.get("snapshots") or {}).get("integration") or {}
+            helper_argv = [
+                *shlex.split(helper),
+                str(self.repo),
+                state["review_issue"],
+                assembly["commit"],
+                target["commit"],
+            ]
+            # A challenge is one-use.  Always obtain a fresh one for each
+            # authorize attempt; a previous failure may have consumed the
+            # verifier state before the coordinator recorded the phase.
+            result = self._run(
+                state, "authorize", helper_argv, cwd=self.repo, env=self._auth_child_env()
+            )
+            if result.returncode != 0:
+                raise BlockedPhase([f"trusted authorization helper failed: {self._result_detail(result)}"])
         result = self._run(
             state,
             "authorize",

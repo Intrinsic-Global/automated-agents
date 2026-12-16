@@ -825,6 +825,24 @@ class CoordinatorTests(unittest.TestCase):
         self.assertGreaterEqual(saved["attempts"]["plan"], 1)
         self.assertTrue(all("stdout" in command for command in saved["commands"]))
 
+    def test_blocked_cycle_resumes_same_state_on_next_pass(self):
+        harness = CoordinatorHarness(self.root)
+        harness.plan_status = "blocked"
+        harness.plan_blockers = ["temporary planner outage"]
+        coordinator = harness.make_coordinator(harness.args())
+        first = coordinator.run_once()
+        self.assertEqual("blocked", first["phase"])
+        self.assertEqual("plan", first["blocked_phase"])
+        cycle_id = first["cycle_id"]
+
+        harness.plan_status = "dependency-closed"
+        harness.plan_blockers = []
+        second = coordinator.run_once()
+
+        self.assertEqual(cycle_id, second["cycle_id"])
+        self.assertEqual("prepared", second["phase"])
+        self.assertEqual("dry-run", second["status"])
+
     def test_new_candidate_set_supersedes_a_blocked_unmapped_cycle(self):
         harness = CoordinatorHarness(self.root)
         harness.cycle_plan_status = "blocked"
@@ -1249,6 +1267,26 @@ class CoordinatorTests(unittest.TestCase):
             coordinator_module.AUTHORIZATION_SCHEMA,
             json.loads(Path(state["authorization_record"]).read_text())["schema"],
         )
+
+    def test_authorize_retry_obtains_a_fresh_one_use_helper_challenge(self):
+        harness = CoordinatorHarness(self.root, review_issue=None)
+        linear = FakeLinear(identifier="PRO-900")
+        env = harness.apply_env(SYMPHONY_COORDINATOR_AUTH_COMMAND="/opt/auth-helper")
+        coordinator = harness.make_coordinator(harness.args(apply=True), env=env, linear=linear)
+        harness.auth_helper_returncode = 1
+        first = coordinator.run_once()
+
+        self.assertEqual("blocked", first["phase"])
+        self.assertEqual("authorize", first["blocked_phase"])
+        self.assertEqual(1, len(harness.runner.commands("auth-helper")))
+        self.assertFalse(harness.runner.commands("symphony_integration_review.py", "authorize"))
+
+        harness.auth_helper_returncode = 0
+        second = coordinator.run_once()
+
+        self.assertEqual("awaiting-promotion", second["phase"])
+        self.assertEqual(2, len(harness.runner.commands("auth-helper")))
+        self.assertEqual(1, len(harness.runner.commands("symphony_integration_review.py", "authorize")))
 
     def test_auth_helper_does_not_replace_required_auth_env(self):
         harness = CoordinatorHarness(self.root)
