@@ -703,6 +703,37 @@ class CoordinatorTests(unittest.TestCase):
         plan_index = harness.runner.index_of("candidate", "plan")
         self.assertLess(stage_index, plan_index)
 
+    def test_failed_staging_batch_falls_back_to_independent_candidates(self):
+        directory = self.pending_directory()
+        self.write_pending(directory, "PRO-10.json", "PRO-10")
+        self.write_pending(directory, "PRO-20.json", "PRO-20")
+        harness = CoordinatorHarness(self.root)
+        original = harness.runner.handler
+        stage_calls = []
+
+        def handle(argv, cwd):
+            if len(argv) > 1 and Path(argv[1]).name == coordinator_module.STAGE_SCRIPT.name:
+                stage_calls.append(argv)
+                issue_args = argv[argv.index("--qualify-pending") + 2:]
+                if len(issue_args) > 1:
+                    return 1, "", "one candidate invalidates the batch"
+                return 0, "", ""
+            return original(argv, cwd)
+
+        harness.runner.handler = handle
+        env = harness.env(SYMPHONY_WORKSPACES_ROOT=str(self.root / "workspaces"))
+
+        state = harness.make_coordinator(self.staging_args(harness), env=env).run_once()
+
+        self.assertEqual("prepared", state["phase"])
+        self.assertEqual(0, state["staging_advance"]["returncode"])
+        self.assertEqual(1, state["staging_advance"]["batch_returncode"])
+        self.assertEqual(3, len(stage_calls))
+        self.assertEqual(
+            [["PRO-10", "PRO-20"], ["PRO-10"], ["PRO-20"]],
+            [call[call.index("--qualify-pending") + 2:] for call in stage_calls],
+        )
+
     def test_staging_failure_does_not_block_admitted_candidates(self):
         directory = self.pending_directory()
         self.write_pending(directory, "PRO-10.json", "PRO-10")

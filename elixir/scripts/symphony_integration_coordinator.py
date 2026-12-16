@@ -1408,13 +1408,42 @@ class Coordinator:
             env=self._configured_child_env(),
             timeout=3600,
         )
+        attempts = [{"issues": list(issues), "returncode": result.returncode}]
+        final_result = result
+        if result.returncode != 0 and len(issues) > 1:
+            # A batch is an optimization, not a shared fate.  If one candidate
+            # invalidates the combined qualification, retry each issue alone
+            # so eligible unrelated candidates can still advance.
+            singles = []
+            failed_result = None
+            for issue in issues:
+                single = self._run(
+                    state,
+                    "staging",
+                    [sys.executable, str(STAGE_SCRIPT), "--qualify-pending", repo_name, issue],
+                    cwd=self.repo,
+                    env=self._configured_child_env(),
+                    timeout=3600,
+                )
+                singles.append({"issues": [issue], "returncode": single.returncode})
+                if single.returncode != 0 and failed_result is None:
+                    failed_result = single
+            attempts.extend(singles)
+            failures = [attempt for attempt in singles if attempt["returncode"] != 0]
+            returncode = 1 if failures else 0
+            if failures:
+                final_result = failed_result or result
+        else:
+            returncode = result.returncode
         state["staging_advance"] = {
             "repo": repo_name,
             "issues": issues,
-            "returncode": result.returncode,
+            "returncode": returncode,
+            "batch_returncode": result.returncode,
+            "attempts": attempts,
         }
         self._save(state)
-        if result.returncode != 0:
+        if returncode != 0:
             # A staging failure must not prevent already-admitted unrelated
             # candidates from progressing.  The plan below will still enforce
             # exact admission/disposition evidence for anything it selects.
@@ -1423,7 +1452,7 @@ class Coordinator:
                     "phase": "staging",
                     "status": "blocked",
                     "at": self._now(),
-                    "detail": self._result_detail(result),
+                    "detail": self._result_detail(final_result),
                 }
             )
             self._save(state)
