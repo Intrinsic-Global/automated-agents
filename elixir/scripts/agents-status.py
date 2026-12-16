@@ -260,6 +260,26 @@ def collect_coordinator_cycles(root: Path) -> list[dict[str, object]]:
     return cycles
 
 
+def integration_throughput(cycles: list[dict[str, object]], now: datetime) -> dict[str, int]:
+    """Count recorded promotions and accepted candidates for the current UTC day."""
+    promotions = 0
+    accepted = 0
+    for cycle in cycles:
+        if cycle.get("phase") != "recorded":
+            continue
+        recorded_at = _epoch_datetime(cycle.get("recorded_at") or cycle.get("updated_at"))
+        if recorded_at is None or recorded_at.date() != now.date():
+            continue
+        promotions += 1
+        selected = _string_list(cycle.get("selected_candidate_ids"))
+        accepted += len(selected) if selected else len(_string_list(cycle.get("candidate_ids")))
+    return {
+        "promotions_today": promotions,
+        "accepted_candidates_today": accepted,
+        "daily_target": 12,
+    }
+
+
 def coordinator_status(root: Path) -> dict[str, object] | None:
     """Summarize the newest active integration-coordinator cycle in ``root``."""
     cycles = collect_coordinator_cycles(root)
@@ -288,6 +308,7 @@ def coordinator_status(root: Path) -> dict[str, object] | None:
         "activity_age": age_text(updated, now),
         "cycle_count": len(cycles),
         "active_cycle_count": len(active),
+        "throughput": integration_throughput(cycles, now),
     }
 
 
@@ -314,6 +335,13 @@ def coordinator_markdown(status: dict[str, object]) -> list[str]:
     parts.append(f"updated {status.get('activity_age', 'unknown')}")
     if int(status.get("active_cycle_count") or 0) > 1:
         parts.append(f"{status['active_cycle_count']} active cycles")
+    throughput = status.get("throughput") or {}
+    if isinstance(throughput, dict):
+        parts.append(
+            "integrated today "
+            f"{int(throughput.get('promotions_today') or 0)}/{int(throughput.get('daily_target') or 12)} promotions"
+            f" ({int(throughput.get('accepted_candidates_today') or 0)} candidates)"
+        )
     lines = ["", "## Integration coordinator", "", " · ".join(parts)]
     blockers = list(status.get("blockers") or [])
     if blockers:

@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -98,6 +99,39 @@ class AgentsStatusCoordinatorTest(unittest.TestCase):
         self.assertEqual("waiting", status["status"])
         self.assertEqual(3, status["cycle_count"])
         self.assertEqual(2, status["active_cycle_count"])
+
+    def test_throughput_counts_promotions_and_accepted_candidates_separately(self):
+        now = int(time.time())
+        write_cycle(
+            self.root,
+            "cycle-today",
+            phase="recorded",
+            status="complete",
+            selected_candidate_ids=["candidate-a", "candidate-b"],
+            updated_at=now,
+        )
+        write_cycle(
+            self.root,
+            "cycle-yesterday",
+            phase="recorded",
+            status="complete",
+            selected_candidate_ids=["candidate-c"],
+            updated_at=now - 86_400,
+        )
+        write_cycle(self.root, "cycle-active", phase="validated", updated_at=now - 10)
+
+        status = agents_status.coordinator_status(self.root)
+        assert status is not None
+        self.assertEqual(
+            {
+                "promotions_today": 1,
+                "accepted_candidates_today": 2,
+                "daily_target": 12,
+            },
+            status["throughput"],
+        )
+        output = agents_status.markdown([], Path("/logs"), status)
+        self.assertIn("integrated today 1/12 promotions (2 candidates)", output)
 
     def test_compact_markdown_includes_cycle_identity_and_blockers(self):
         write_cycle(
