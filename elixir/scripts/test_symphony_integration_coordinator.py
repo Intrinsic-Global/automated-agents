@@ -554,6 +554,11 @@ class CoordinatorHarness:
                     "" if self.authorize_returncode == 0 else "authorization failed",
                 )
             raise AssertionError(f"unexpected review action: {action}")
+        if argv[1:4] == ["integration", "stability", "snapshot"]:
+            output = Path(self._option(argv, "--output"))
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(json.dumps({"observed_at": 1_000, "refs": {}}) + "\n", encoding="utf-8")
+            return 0, json.dumps({"status": "snapshotted", "output": str(output)}), ""
         if argv[1:3] == ["integration", "verify"]:
             output = Path(self._option(argv, "--output"))
             output.parent.mkdir(parents=True, exist_ok=True)
@@ -1246,6 +1251,26 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual("prepared", state["phase"])
         self.assertEqual("linear-config-missing", state["status"])
         self.assertTrue(any("team configuration" in item for item in state["blockers"]))
+
+    def test_auto_stability_snapshot_is_bound_into_authorization(self):
+        harness = CoordinatorHarness(self.root)
+        env = harness.apply_env(
+            SYMPHONY_COORDINATOR_AUTO_STABILITY_SNAPSHOT="1",
+            PRF_DEV_INTEGRATION_STABILITY_SNAPSHOT="",
+        )
+        coordinator = harness.make_coordinator(harness.args(apply=True), env=env, linear=FakeLinear())
+
+        state = coordinator.run_once()
+
+        self.assertEqual("awaiting-promotion", state["phase"])
+        snapshot = Path(state["stability_snapshot"])
+        self.assertTrue(snapshot.is_file())
+        self.assertEqual(
+            ["integration", "stability", "snapshot"],
+            harness.runner.commands("stability", "snapshot")[0]["argv"][1:4],
+        )
+        authorize = harness.runner.commands("symphony_integration_review.py", "authorize")[0]
+        self.assertEqual(str(snapshot), authorize["env"]["PRF_DEV_INTEGRATION_STABILITY_SNAPSHOT"])
 
     def test_prepare_authorize_and_route_flow_uses_trusted_helper(self):
         harness = CoordinatorHarness(self.root, review_issue=None)

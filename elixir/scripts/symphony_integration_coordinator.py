@@ -2405,20 +2405,69 @@ class Coordinator:
     def _auth_env_configured(self) -> bool:
         return all(self.env.get(name, "").strip() for name in AUTH_ENV)
 
+    def _auto_stability_enabled(self) -> bool:
+        return bool(
+            getattr(self.args, "auto_stability_snapshot", False)
+            or self.env.get("SYMPHONY_COORDINATOR_AUTO_STABILITY_SNAPSHOT", "").lower()
+            in {"1", "true", "yes"}
+        )
+
     def _configured_child_env(self) -> dict[str, str]:
         """Environment for trusted host-side helper subprocesses."""
         child = os.environ.copy()
         child.update(self.env)
         return child
 
-    def _auth_child_env(self) -> dict[str, str]:
+    def _auth_child_env(self, state: dict[str, Any] | None = None) -> dict[str, str]:
         """Child environment for the trusted helper and review authorize.
 
         The helper is a separate process: it can write the configured response
         file but cannot mutate the coordinator's environment.  Always pass the
         coordinator's configured PRF_DEV_INTEGRATION_* values explicitly.
         """
-        return self._configured_child_env()
+        child = self._configured_child_env()
+        if state and state.get("stability_snapshot"):
+            child["PRF_DEV_INTEGRATION_STABILITY_SNAPSHOT"] = str(state["stability_snapshot"])
+        return child
+
+    def _ensure_stability_snapshot(self, state: dict[str, Any]) -> None:
+        if state.get("stability_snapshot"):
+            path = Path(str(state["stability_snapshot"]))
+            if path.is_file() and not path.is_symlink():
+                return
+            raise BlockedPhase(["recorded stability snapshot is missing or unsafe"])
+        if not self._auto_stability_enabled():
+            return
+        output = self._artifact_dir(state["cycle_id"]) / "stability-snapshot.json"
+        if not output.exists():
+            result = self._run(
+                state,
+                "stability",
+                [
+                    *self.prf_dev,
+                    "integration",
+                    "stability",
+                    "snapshot",
+                    "--repo",
+                    str(self.repo),
+                    "--staging-refs",
+                    self.interactive_ref,
+                    self.symphony_ref,
+                    "--output",
+                    str(output),
+                ],
+                cwd=self.repo,
+                env=self._configured_child_env(),
+                timeout=300,
+            )
+            if result.returncode != 0:
+                raise BlockedPhase(
+                    [f"stability snapshot failed: {self._result_detail(result)}"]
+                )
+        if output.is_symlink() or not output.is_file():
+            raise BlockedPhase(["stability snapshot did not leave a regular file"])
+        state["stability_snapshot"] = str(output)
+        self._save(state)
 
     def _validate_authorization_record(self, state: dict[str, Any], path: Path) -> None:
         if path.is_symlink() or not path.is_file():
@@ -2494,14 +2543,19 @@ class Coordinator:
                     "it cannot configure the parent environment"
                 ]
             )
-        if not (
+        if not self._auto_stability_enabled() and not (
             self.env.get("PRF_DEV_INTEGRATION_STABILITY_SNAPSHOT", "").strip()
             or self.env.get("PRF_DEV_INTEGRATION_STABILITY_REPORT", "").strip()
         ):
             raise BlockedPhase(
-                ["stability evidence is not configured; set "
+                ["stability evidence is not configured; enable "
+                 "SYMPHONY_COORDINATOR_AUTO_STABILITY_SNAPSHOT or set "
                  "PRF_DEV_INTEGRATION_STABILITY_SNAPSHOT or PRF_DEV_INTEGRATION_STABILITY_REPORT"]
             )
+        # Capture the staging refs before the review is routed.  The snapshot
+        # is copied into the review root by authorize and checked again before
+        # promotion, so later staging movement cannot be hidden.
+        self._ensure_stability_snapshot(state)
         helper = getattr(self.args, "auth_command", None) or self.env.get(
                     "SYMPHONY_COORDINATOR_AUTH_COMMAND", ""
                 ).strip()
@@ -2520,7 +2574,7 @@ class Coordinator:
             # authorize attempt; a previous failure may have consumed the
             # verifier state before the coordinator recorded the phase.
             result = self._run(
-                state, "authorize", helper_argv, cwd=self.repo, env=self._auth_child_env()
+                state, "authorize", helper_argv, cwd=self.repo, env=self._auth_child_env(state)
             )
             if result.returncode != 0:
                 raise BlockedPhase([f"trusted authorization helper failed: {self._result_detail(result)}"])
@@ -2531,7 +2585,7 @@ class Coordinator:
              "--repo", str(self.repo), "--issue", state["review_issue"],
              "--review-root", str(self.review_root)],
             cwd=self.repo,
-            env=self._auth_child_env(),
+            env=self._auth_child_env(state),
         )
         if result.returncode != 0:
             raise BlockedPhase([f"review authorize failed: {self._result_detail(result)}"])
@@ -2909,6 +2963,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repo-config", type=Path, help="symphony-repos.json path")
     parser.add_argument("--repo-config-name", default=None, help="repo entry in symphony-repos.json (default: prf)")
     parser.add_argument("--auth-command", help="trusted authorization helper (overrides env)")
+    parser.add_argument(
+        "--auto-stability-snapshot",
+        action="store_true",
+        help="capture a per-cycle staging stability snapshot before authorization",
+    )
     parser.add_argument(
         "--advance-staging",
         action="store_true",

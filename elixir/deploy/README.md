@@ -126,12 +126,16 @@ systemctl --user enable --now \
   symphony-agents-status.timer
 ```
 
-Before the first applied cycle, capture the staging-stability snapshot with
-`prf-dev integration stability snapshot` and set `PRF_DEV_INTEGRATION_STABILITY_SNAPSHOT`.
-Configure the integration-promoter trust policy, challenge state/response paths, and the
-trusted authorization helper. The coordinator calls `symphony_integration_review.py
-authorize` before routing the review issue; the helper must write the decrypted response
-to `PRF_DEV_INTEGRATION_AGENT_AUTH_RESPONSE` without exposing it to candidate code.
+Before the first applied cycle, set `SYMPHONY_COORDINATOR_AUTO_STABILITY_SNAPSHOT=1`
+(the supplied default) so the coordinator captures a per-cycle staging-stability
+snapshot before authorization and passes it through to promotion. Alternatively,
+capture one with `prf-dev integration stability snapshot` and set
+`PRF_DEV_INTEGRATION_STABILITY_SNAPSHOT` (or a precomputed
+`PRF_DEV_INTEGRATION_STABILITY_REPORT`). Configure the integration-promoter trust
+policy, challenge state/response paths, and the trusted authorization helper. The
+coordinator calls `symphony_integration_review.py authorize` before routing the review
+issue; the helper must write the decrypted response to
+`PRF_DEV_INTEGRATION_AGENT_AUTH_RESPONSE` without exposing it to candidate code.
 The supplied `symphony_promoter_auth.py` implements this contract: it issues a fresh
 one-use challenge, decrypts it with the host-only age identity configured by
 `SYMPHONY_PROMOTER_AGE_IDENTITY`, and atomically writes the response. Keep that identity
